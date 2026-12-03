@@ -16,9 +16,8 @@ uint64_t Add(uint64_t left, uint64_t right) {
 }
 
 bool IsDepthPlane(const ImageInfo& info) {
-	return (info.IsDepth() || info.pixel_format == vk::Format::eS8Uint) &&
-	       (info.tile_mode == Prospero::TileMode::kDepth ||
-	        info.tile_mode == Prospero::TileMode::kLinear);
+	return info.IsDepth() && (info.tile_mode == Prospero::TileMode::kDepth ||
+	                          info.tile_mode == Prospero::TileMode::kLinear);
 }
 
 GuestRange TiledMipRange(const ImageInfo& info, uint32_t level) {
@@ -230,66 +229,59 @@ uint32_t ImageInfo::DataAlignment() const {
 	return tiling.block.block_size;
 }
 
-int32_t ImageInfo::SliceOf(const ImageInfo& container, int32_t mip) const noexcept {
+ImageSubresource ImageInfo::SubresourceOf(const ImageInfo& container) const noexcept {
 	if (!IsCompatible(container) || tile_mode != container.tile_mode || type != container.type ||
 	    IsVolume() || resources.levels != 1 || resources.layers == 0 ||
-	    container.resources.layers == 0 || mip < 0 ||
-	    static_cast<uint32_t>(mip) >= container.resources.levels ||
-	    container.resources.levels > container.mip_layout.size() ||
-	    !data.Valid() || !container.data.Valid() || data.address < container.data.address ||
-	    data.End() > container.data.End()) {
-		return -1;
-	}
-	if (HasStencil() != container.HasStencil() ||
+	    container.resources.layers == 0 ||
+	    container.resources.levels > container.mip_layout.size() || !data.Valid() ||
+	    !container.data.Valid() || data.address < container.data.address ||
+	    data.End() > container.data.End() ||
+	    container.data.size % container.resources.layers != 0 ||
+	    data.size % resources.layers != 0 || HasStencil() != container.HasStencil() ||
 	    (HasStencil() && (stencil.address < container.stencil.address ||
 	                      stencil.End() > container.stencil.End()))) {
-		return -1;
-	}
-
-	const auto  level  = static_cast<uint32_t>(mip);
-	const auto& layout = container.mip_layout[level];
-	if (extent.width != std::max(container.extent.width >> level, 1u) ||
-	    extent.height != std::max(container.extent.height >> level, 1u) ||
-	    extent.depth != container.extent.depth || mip_layout[0].pitch != layout.pitch ||
-	    mip_layout[0].height != layout.height || layout.size == 0 ||
-	    layout.size % container.resources.layers != 0 ||
-	    container.data.size % container.resources.layers != 0 ||
-	    data.size % resources.layers != 0) {
-		return -1;
+		return {};
 	}
 
 	// PS5 block slices contain the entire reversed mip chain. A rebased tail
 	// descriptor covers its addressed span within the shared tail block.
-	const auto slice_stride = container.data.size / container.resources.layers;
-	const auto child_stride = data.size / resources.layers;
-	auto mip_offset = layout.offset;
-	auto mip_size   = layout.size / container.resources.layers;
-	const auto compact_size = CompactMipSize(*this);
-	if (compact_size != 0 && child_stride == compact_size && mip_layout[0].size == compact_size) {
-		const auto range = TiledMipRange(container, level);
-		if (range.size != compact_size) {
-			return -1;
-		}
-		mip_offset = range.address;
-		mip_size   = range.size;
-	} else if (mip_layout[0].tail_x != layout.tail_x || mip_layout[0].tail_y != layout.tail_y) {
-		return -1;
-	}
-	if (child_stride != mip_size || mip_offset >= slice_stride ||
-	    child_stride > slice_stride - mip_offset ||
-	    (resources.layers > 1 && child_stride != slice_stride)) {
-		return -1;
-	}
+	const auto slice_stride  = container.data.size / container.resources.layers;
+	const auto child_stride  = data.size / resources.layers;
 	const auto address_delta = data.address - container.data.address;
-	if (address_delta < mip_offset || (address_delta - mip_offset) % slice_stride != 0) {
-		return -1;
+	const auto layer         = address_delta / slice_stride;
+	if ((resources.layers > 1 && child_stride != slice_stride) || layer > INT32_MAX) {
+		return {};
 	}
-	const auto layer = (address_delta - mip_offset) / slice_stride;
-	if (layer > INT32_MAX || layer >= container.resources.layers ||
-	    resources.layers > container.resources.layers - layer) {
-		return -1;
+	const auto compact_size = CompactMipSize(*this);
+	const bool compact =
+	    compact_size != 0 && child_stride == compact_size && mip_layout[0].size == compact_size;
+	// Tail levels share an offset, so the extent identifies the level.
+	for (uint32_t level = 0; level < container.resources.levels; ++level) {
+		const auto& layout = container.mip_layout[level];
+		if (extent.width != std::max(container.extent.width >> level, 1u) ||
+		    extent.height != std::max(container.extent.height >> level, 1u) ||
+		    mip_layout[0].pitch != layout.pitch || mip_layout[0].height != layout.height ||
+		    layout.size == 0 || layout.size % container.resources.layers != 0) {
+			continue;
+		}
+		auto mip_offset = layout.offset;
+		if (compact) {
+			const auto range = TiledMipRange(container, level);
+			if (range.size != compact_size) {
+				continue;
+			}
+			mip_offset = range.address;
+		} else if (mip_layout[0].tail_x != layout.tail_x || mip_layout[0].tail_y != layout.tail_y ||
+		           child_stride != layout.size / container.resources.layers) {
+			continue;
+		}
+		if (mip_offset != address_delta % slice_stride ||
+		    child_stride > slice_stride - mip_offset) {
+			continue;
+		}
+		return {static_cast<int32_t>(level), static_cast<int32_t>(layer)};
 	}
-	return static_cast<int32_t>(layer);
+	return {};
 }
 
 uint64_t ImageInfo::LinearSize(uint32_t levels) const {
@@ -315,12 +307,7 @@ std::vector<vk::BufferImageCopy> ImageInfo::BufferCopies(uint64_t buffer_offset,
 	levels = levels == 0 ? resources.levels : levels;
 	EXIT_IF(levels > resources.levels || levels > mip_layout.size() || tiling.texel_width == 0 ||
 	        tiling.texel_height == 0);
-	auto aspect = vk::ImageAspectFlagBits::eColor;
-	if (IsDepth()) {
-		aspect = vk::ImageAspectFlagBits::eDepth;
-	} else if (pixel_format == vk::Format::eS8Uint) {
-		aspect = vk::ImageAspectFlagBits::eStencil;
-	}
+	const auto                       aspect = DataAspect(pixel_format);
 	const auto                       linear = LinearLayout();
 	std::vector<vk::BufferImageCopy> copies;
 	std::array<uint32_t, 16>         image_heights {};

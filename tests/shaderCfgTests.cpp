@@ -144,7 +144,7 @@ struct TestCompileResult {
 TestCompileResult RecompileForTest(
     std::span<const uint32_t> code,
     const ShaderRecompiler::CompileOptions &options,
-    uint32_t push_data_start_dword = 0) {
+    ShaderRecompiler::IR::PushData::Window push_data = {}) {
   auto translated = ShaderRecompiler::TranslateProgram(code, options);
   auto plan = ShaderRecompiler::IR::ExtractResourcePlan(translated.program);
   ShaderRecompiler::IR::ResourceSnapshot resources;
@@ -158,7 +158,7 @@ TestCompileResult RecompileForTest(
             plan, runtime, resources, specialization),
         "test shader resources did not materialize");
   auto compiled = ShaderRecompiler::CompileProgram(
-      std::move(translated), options, specialization, push_data_start_dword);
+      std::move(translated), options, specialization, push_data);
   return {std::move(compiled.spirv), std::move(compiled.decoded_dump),
           std::move(compiled.ir_dump), std::move(compiled.program),
           std::move(resources)};
@@ -1177,8 +1177,7 @@ void TestNormalizedImageContracts() {
         "normalized image block extent changed");
   Check(subresource.IsCompatible(container),
         "normalized compatible image was rejected");
-  Check(subresource.MipOf(container) == 0 &&
-            subresource.SliceOf(container, 0) == 1,
+  Check(subresource.SubresourceOf(container) == ImageSubresource{0, 1},
         "PS5 mip-chain stride did not resolve the captured second array layer");
 
   auto smaller = subresource;
@@ -1186,29 +1185,29 @@ void TestNormalizedImageContracts() {
   smaller.extent = {128, 128, 1};
   smaller.pitch = 128;
   smaller.mip_layout[0] = {0, 0x10000, 128, 128};
-  Check(smaller.MipOf(container) == 1 && smaller.SliceOf(container, 1) == 0,
+  Check(smaller.SubresourceOf(container) == ImageSubresource{1, 0},
         "PS5 reversed mip ordering did not resolve the captured smaller mip");
 
   auto boundary = subresource;
   boundary.data.address = container.data.address + 99 * 0x56000 + 0x16000;
-  Check(boundary.SliceOf(container, 0) == 99,
+  Check(boundary.SubresourceOf(container) == ImageSubresource{0, 99},
         "PS5 array lookup rejected the final complete layer");
   boundary.data.address += 0x56000;
-  Check(boundary.MipOf(container) == -1,
+  Check(boundary.SubresourceOf(container).mip == -1,
         "PS5 array lookup accepted a layer beyond the parent range");
   boundary = subresource;
   boundary.data.address += 0x1000;
-  Check(boundary.MipOf(container) == -1,
+  Check(boundary.SubresourceOf(container).mip == -1,
         "PS5 array lookup accepted a misaligned layer address");
   boundary = subresource;
   boundary.resources.layers = 2;
   boundary.data.size *= 2;
   boundary.mip_layout[0].size *= 2;
-  Check(boundary.MipOf(container) == -1,
+  Check(boundary.SubresourceOf(container).mip == -1,
         "PS5 array lookup accepted contiguous child layers with a different stride");
   boundary = subresource;
   boundary.mip_layout[0].pitch *= 2;
-  Check(boundary.MipOf(container) == -1,
+  Check(boundary.SubresourceOf(container).mip == -1,
         "PS5 array lookup accepted a different storage pitch");
 
   auto small_atlas = container;
@@ -1225,17 +1224,33 @@ void TestNormalizedImageContracts() {
   small_child.extent = {32, 32, 1};
   small_child.pitch = 32;
   small_child.mip_layout[0] = {0, 0x1000, 32, 32};
-  Check(small_child.MipOf(small_atlas) == 0 &&
-            small_child.SliceOf(small_atlas, 0) == 6,
+  Check(small_child.SubresourceOf(small_atlas) == ImageSubresource{0, 6},
         "PS5 array lookup doubled the captured small-atlas layer index");
   small_child.data.address = 0x23900d000;
-  Check(small_child.MipOf(small_atlas) == -1,
+  Check(small_child.SubresourceOf(small_atlas).mip == -1,
         "PS5 array lookup treated a packed tail block as the full-size mip");
+
+  // A stencil plane must lie within the container's stencil plane.
+  auto stenciled = container;
+  stenciled.stencil = {0x250000000, 100 * 0x10000};
+  auto stencil_child = subresource;
+  stencil_child.stencil = {stenciled.stencil.End() - 0x10000, 0x10000};
+  Check(stencil_child.SubresourceOf(stenciled) == ImageSubresource{0, 1},
+        "PS5 array lookup rejected a stencil plane ending with its parent");
+  Check(subresource.SubresourceOf(stenciled).mip == -1 &&
+            stencil_child.SubresourceOf(container).mip == -1,
+        "PS5 array lookup ignored a missing stencil plane");
+  auto below = stencil_child;
+  below.stencil.address = stenciled.stencil.address - 0x10000;
+  auto past = stencil_child;
+  past.stencil.address += 0x1000;
+  Check(below.SubresourceOf(stenciled).mip == -1 && past.SubresourceOf(stenciled).mip == -1,
+        "PS5 array lookup accepted a stencil plane outside its parent");
 
   auto incompatible = subresource;
   incompatible.samples = 2;
   Check(!incompatible.IsCompatible(container) &&
-            incompatible.MipOf(container) == -1,
+            incompatible.SubresourceOf(container).mip == -1,
         "sample-count mismatch was accepted as a compatible image");
 
   auto compressed = container;
@@ -1293,13 +1308,12 @@ void TestRebasedTextureMipViews() {
                 view.tiled_slice_stride == std::max<uint64_t>(0x1000, bytes) &&
                 view.DataAlignment() == std::min<uint64_t>(0x1000,
                                                std::max<uint64_t>(0x100, bytes)) &&
-                view.MipOf(chain) == static_cast<int32_t>(level) &&
-                view.SliceOf(chain, static_cast<int32_t>(level)) ==
-                    static_cast<int32_t>(layer),
+                view.SubresourceOf(chain) ==
+                    ImageSubresource{static_cast<int32_t>(level), static_cast<int32_t>(layer)},
             "rebased mip footprint/origin or parent layer stride was incorrect");
       view.UpdateSize();
       Check(view.data.size == bytes && view.mip_layout[0].size == bytes &&
-                view.MipOf(chain) == static_cast<int32_t>(level),
+                view.SubresourceOf(chain).mip == static_cast<int32_t>(level),
             "resizing a normalized view lost its compact footprint");
     }
   }
@@ -1309,19 +1323,19 @@ void TestRebasedTextureMipViews() {
             view.LinearLayout().mips[0].pitch == 32 && view.LinearSize() == 0x1000,
         "captured 16x16 view changed its padded tiling or linear transfer size");
   view.data.address += 0x800;
-  Check(view.MipOf(chain) == -1, "tail view accepted the following mip's address");
+  Check(view.SubresourceOf(chain).mip == -1, "tail view accepted the following mip's address");
   view = make_view(4, 0);
   view.mip_layout[0].pitch /= 2;
-  Check(view.MipOf(chain) == -1, "tail view accepted a different padded pitch");
+  Check(view.SubresourceOf(chain).mip == -1, "tail view accepted a different padded pitch");
   view = make_view(4, 0);
   view.resources.layers = 2;
   view.data.size *= 2;
   view.mip_layout[0].size *= 2;
-  Check(view.MipOf(chain) == -1, "tail array view ignored the parent chain stride");
+  Check(view.SubresourceOf(chain).mip == -1, "tail array view ignored the parent chain stride");
   view = make_view(4, 0);
   view.data = {chain.data.address, 0x1000};
   view.UpdateSize();
-  Check(view.MipOf(chain) == -1,
+  Check(view.SubresourceOf(chain).mip == -1,
         "full-block child ignored the parent mip's nonzero tail origin");
 
   for (uint32_t variant = 0; variant < 9; ++variant) {
@@ -1379,14 +1393,14 @@ void TestRebasedTextureMipViews() {
   Check(sparse_chain.tiled_slice_stride == 0x16000 &&
             sparse.data.size == 0x60 && sparse.mip_layout[0].size == 0x60 &&
             sparse.DataAlignment() == 0x100 && sparse.LinearSize() == 0x200 &&
-            sparse.MipOf(sparse_chain) == 5 && sparse.SliceOf(sparse_chain, 5) == 6,
+            sparse.SubresourceOf(sparse_chain) == ImageSubresource{5, 6},
         "captured sparse 2x2 view lost its byte span, tail origin, or array layer");
   sparse.UpdateSize();
   Check(sparse.data.size == 0x60 && sparse.mip_layout[0].size == 0x60 &&
             sparse.DataAlignment() == 0x100,
         "repeated sparse view sizing changed its span or alignment");
   sparse.data.address -= 0x100;
-  Check(sparse.MipOf(sparse_chain) == -1,
+  Check(sparse.SubresourceOf(sparse_chain).mip == -1,
         "sparse view accepted a different mip-tail origin");
 }
 
@@ -2088,7 +2102,7 @@ void TestSopkCompareImmediateExtension() {
     }
   }
 
-  // GTA3's LUT GS exports its UV parameter only when packed primitive count > 0.
+  // This LUT GS exports its UV parameter only when packed primitive count > 0.
   for (uint32_t counts : {0x00000006u, 0x00020006u}) {
     const std::array shader = {
         EncodeSMovB32(2, 255), counts,
@@ -2516,6 +2530,18 @@ void TestFloatComparisonInputModes() {
     }
     Check(comparisons == 2, "comparison input-mode fixture did not translate both precisions");
   }
+
+  const auto check_graphics_keys = [](auto input) {
+    input.float_mode = 0;
+    const auto flush_key = MakeStageStaticKey(input);
+    for (const uint8_t mode : {0x40, 0x80, 0xc0}) {
+      input.float_mode = mode;
+      Check((MakeStageStaticKey(input) == flush_key) == (mode == 0x80),
+            "graphics shaders must specialize on the FP16 input denormal bit");
+    }
+  };
+  check_graphics_keys(ShaderVertexInputInfo{});
+  check_graphics_keys(ShaderPixelInputInfo{});
 }
 
 void CheckNewDecoderUnsupported(const uint32_t *shader, uint32_t words,
@@ -3004,7 +3030,6 @@ void TestNewShaderDecoderArchitecture() {
             d16_hi_write.src1.sdwa_sel == 5u,
         "DS decoder rejected the captured high-half D16 write");
 
-  // Captured from GTA V (PPSA04264) compute shader, pc 0x1598.
   const uint32_t d16_hi_byte_write_ds[] = {0xda800200u, 0x00001413u};
   Instruction d16_hi_byte_write;
   ShaderRecompiler::Decoder::DecodeInstruction(d16_hi_byte_write_ds, 0u,
@@ -4133,7 +4158,7 @@ void TestPixelAncillaryLayerInput() {
 void TestGraphicsCreateInterpolantMapping() {
   ShaderRegister regs[32] = {};
 
-  Check(Gen5::AgcCreateInterpolantMapping(regs, nullptr, nullptr) == 0,
+  Check(Agc::AgcCreateInterpolantMapping(regs, nullptr, nullptr) == 0,
         "null pixel shader interpolant mapping failed");
   for (uint32_t i = 0; i < 32u; i++) {
     Check(regs[i].offset == Pm4::SPI_PS_INPUT_CNTL_0 + i,
@@ -4143,7 +4168,7 @@ void TestGraphicsCreateInterpolantMapping() {
   }
 
   ShaderRegister native_regs[32] = {};
-  Check(Gen5::AgcCreateInterpolantMapping2(native_regs, nullptr, nullptr) == 0,
+  Check(Agc::AgcCreateInterpolantMapping2(native_regs, nullptr, nullptr) == 0,
         "native interpolant mapping identity path failed");
   for (uint32_t i = 0; i < 32u; i++) {
     Check(native_regs[i].offset == Pm4::SPI_PS_INPUT_CNTL_0 + i,
@@ -4189,7 +4214,7 @@ void TestGraphicsCreateInterpolantMapping() {
   ps.input_semantics = ps_semantics;
   ps.num_input_semantics = static_cast<uint32_t>(std::size(ps_semantics));
 
-  Check(Gen5::AgcCreateInterpolantMapping(regs, &gs, &ps) == 0,
+  Check(Agc::AgcCreateInterpolantMapping(regs, &gs, &ps) == 0,
         "shader interpolant mapping failed");
   Check(regs[0].value == 0x00000005u,
         "matched interpolant mapping did not use GS hardware mapping");
@@ -4202,7 +4227,7 @@ void TestGraphicsCreateInterpolantMapping() {
   Check(regs[6].offset == Pm4::SPI_PS_INPUT_CNTL_0 + 6u && regs[6].value == 6u,
         "interpolant identity tail was not filled");
 
-  Check(Gen5::AgcCreateInterpolantMapping2(native_regs, &gs, &ps) == 0,
+  Check(Agc::AgcCreateInterpolantMapping2(native_regs, &gs, &ps) == 0,
         "native shader interpolant mapping failed");
   Check(native_regs[0].value == 0x00000005u &&
             native_regs[1].value == 0x00000220u &&
@@ -6158,7 +6183,7 @@ void TestBoundedMaterialBufferStores(bool scalar_key) {
   Check(!materialize(), "material selection accepted a non-buffer descriptor type");
   batch_root[11] &= ~(1u << 30u);
   Check(materialize(), "restored material batch failed to materialize");
-  auto result = ShaderRecompiler::CompileProgram(std::move(translated), options, specialization, 0u);
+  auto result = ShaderRecompiler::CompileProgram(std::move(translated), options, specialization);
   CheckSpirvBinaryValidates(result.spirv);
 #if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
   auto unbounded = code;
@@ -6920,7 +6945,7 @@ void TestNewShaderRecompilerPlanningOnlyLoads() {
   ir.Emit(IR::ValueOpcode::ReferenceU32, {read});
   program.shader_info_complete = false;
   IR::CollectShaderInfo(program, options.input_info);
-  const auto spirv = Spirv::EmitProgram(program, options.input_info, 0, {}, true);
+  const auto spirv = Spirv::EmitProgram(program, options.input_info, {}, {}, true);
   CheckSpirvBinaryValidates(spirv);
   Check(spirv == result.spirv,
         "planning-only loads or references emitted GPU operands/instructions");
@@ -7378,10 +7403,12 @@ void TestGraphicsComputeGetreg() {
               decoded.src0.value == (word & 0xffffu), "GETREG field or VCC destination decoded incorrectly");
     for (const auto wave : {32u, 64u}) {
       IR::Program program;
+      program.stage = ShaderType::Compute;
       program.wave_size = wave;
       IR::Block block;
-      Frontend::Translator translator(program, &block, 1, Frontend::NoLaneSpills, false, true);
+      Frontend::Translator translator(program, &block, 1, Frontend::NoLaneSpills, 0xc0);
       translator.TranslateInstruction(decoded);
+      Check(program.info.reads_queue_id, "GETREG did not record its queue read");
       bool wrote_vcc = false;
       for (const auto& inst : block) {
         Check(inst.GetOpcode() != IR::ValueOpcode::SetScc, "GETREG changed SCC");
@@ -7405,13 +7432,10 @@ void TestGraphicsComputeGetreg() {
   (void)PrepareProgram(regs, graphics);
   (void)PrepareProgram(regs, async);
   Check(!graphics.async_compute && async.async_compute &&
-            MakeStageStaticKey(graphics) != MakeStageStaticKey(async) &&
-            MakeStageStaticKey(graphics).size() == MakeStageStaticKey(async).size(),
-        "compute input reset or cache identity lost queue provenance");
+            MakeStageStaticKey(graphics) == MakeStageStaticKey(async),
+        "compute input reset lost the queue, or the queue split the cache identity");
 #if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
   auto options = MakeCompileOptions(ShaderType::Compute);
-  options.input_info.compute = &async;
-  ExpectFatal([&] { (void)TranslateProgram(shader, options); }, "async GETREG used graphics constants");
   auto vertex = MakeCompileOptions(ShaderType::Vertex);
   ExpectFatal([&] { (void)TranslateProgram(shader, vertex); }, "vertex GETREG used compute constants");
   options.input_info.compute = &graphics;
@@ -7762,7 +7786,7 @@ void TestMeshExportStorage() {
     options.back_code = split ? std::span{back} : std::span<const uint32_t>{};
     const auto result = RecompileForTest(
         split ? std::span{front} : std::span<const uint32_t>{monolithic},
-        options, push_data_start);
+        options, {.begin = push_data_start});
     CheckSpirvBinaryValidates(result.spirv);
     const auto &layout = result.program.bindings;
     Check(layout.UsesPushData() == (push_data_start == PushData::MeshDrawDwordCount) &&
@@ -10557,13 +10581,13 @@ void TestAutomaticObjectPrimitiveId() {
   auto options = MakeCompileOptions(ShaderType::Pixel);
   options.input_info.pixel = &pixel;
   options.user_data = user_data;
-  const auto prefix = PushData::GraphicsDrawDwords(false, true);
-  Check(prefix == 1 && PushData::GraphicsDrawDwords(false, false) == 0 &&
-            PushData::GraphicsDrawDwords(true, false) == PushData::MeshDrawDwordCount,
-        "graphics draw data reserved an incorrect prefix");
-  for (const uint32_t start : {prefix, PushData::DwordCount}) {
-    const auto result = RecompileForTest(shader, options, start);
-    Check(result.program.bindings.UsesPushData() == (start == prefix),
+  const auto window = PushData::GraphicsWindow(false, true);
+  Check(window.begin == 0 && window.end == PushData::ObjectIdDword &&
+            PushData::GraphicsWindow(true, true).begin == PushData::MeshDrawDwordCount,
+        "object ID and mesh draw parameters need separate push constants");
+  for (const uint32_t start : {window.begin, window.end}) {
+    const auto result = RecompileForTest(shader, options, {.begin = start, .end = window.end});
+    Check(result.program.bindings.UsesPushData() == (start == window.begin),
           "object ID changed shader-data push/spill selection");
     Check(std::ranges::any_of(result.program.info.outputs, [](const StageOutput& output) {
             return output.kind == StageOutputKind::Mrt && output.location == 0;
@@ -10579,7 +10603,7 @@ void TestAutomaticObjectPrimitiveId() {
   }
 #if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
   pixel.target_shader_mask = 0xf0000000u;
-  ExpectFatal([&] { (void)RecompileForTest(shader, options, prefix); },
+  ExpectFatal([&] { (void)RecompileForTest(shader, options, window); },
               "automatic RT7 silently overlapped an explicit MRT7 export");
 #endif
 }
@@ -10996,47 +11020,41 @@ void TestLogicalAlphaBlendExport() {
         "guest dual-source export was replaced by synthetic alpha");
 }
 
-void TestNewShaderRecompilerEarlyZDisabledWhenPixelKillEnabled() {
+void TestNewShaderRecompilerPixelDepthOrder() {
   constexpr uint32_t ExecutionModeEarlyFragmentTests = 9;
-
-  const uint32_t shader[] = {
-      EncodeExp0(0x00, 0xf, true, false, true),
-      EncodeExp1(0, 1, 2, 3),
-      0xbf810000u,
-  };
-
-  ShaderPixelInputInfo ps_info;
-  ps_info.ps_early_z = true;
-  ps_info.ps_pixel_kill_enable = true;
-
-  auto options = MakeCompileOptions(ShaderType::Pixel);
-  options.input_info.pixel = &ps_info;
-
-  auto result = RecompileForTest(shader, options);
-  Check(SpirvInstructionOpcodeCount(result.spirv, 252) != 0,
-        "pixel valid-mask export should still lower to OpKill");
-  Check(!SpirvContainsExecutionMode(result.spirv,
-                                    ExecutionModeEarlyFragmentTests),
-        "pixel shaders that may kill fragments must not request "
-        "EarlyFragmentTests");
-  CheckSpirvBinaryValidates(result.spirv);
-
-  const uint32_t ordinary_shader[] = {
-      EncodeExp0(0x00, 0xf),
-      EncodeExp1(0, 1, 2, 3),
-      0xbf810000u,
-  };
-  ps_info.ps_pixel_kill_enable = false;
-  auto ordinary_result = RecompileForTest(ordinary_shader, options);
-  const auto ordinary_source = DisassembleSpirvBinary(ordinary_result.spirv);
-  Check(SpirvInstructionOpcodeCount(ordinary_result.spirv, 252) == 0,
-        "ordinary pixel shader unexpectedly contains OpKill");
-  Check((ordinary_source.find("pixel_valid_mask_active") == std::string::npos),
-        "ordinary pixel shader allocated pixel-valid state");
-  Check(SpirvContainsExecutionMode(ordinary_result.spirv,
-                                   ExecutionModeEarlyFragmentTests),
-        "ordinary early-Z pixel shader lost EarlyFragmentTests");
-  CheckSpirvBinaryValidates(ordinary_result.spirv);
+  const std::array<Prospero::ColorComponentMapping, 8> mappings{};
+  const std::array cases{std::array{false, false, true},
+                         std::array{true, false, false},
+                         std::array{true, true, true}};
+  for (const auto &[kill, depth_before_shader, early_tests] : cases) {
+    const uint32_t shader[] = {EncodeExp0(0x00, 0xf, true, false, kill),
+                               EncodeExp1(0, 1, 2, 3), EncodeSopp(0x01)};
+    HW::PixelShaderInfo regs{};
+    regs.ps_regs.data_addr = reinterpret_cast<uint64_t>(shader);
+    ShaderMappedData mapped{};
+    mapped.code_size_bytes = sizeof(shader);
+    ShaderMapUserData(regs.ps_regs.data_addr, mapped);
+    HW::ShaderRegisters sh{};
+    sh.db_shader_control.shader_z_behavior = 1;
+    sh.db_shader_control.shader_kill_enable = kill;
+    sh.db_shader_control.depth_before_shader = depth_before_shader;
+    ShaderPixelInputInfo input{};
+    const auto params = PrepareProgram(regs, sh, mappings, input);
+    auto options = MakeCompileOptions(ShaderType::Pixel);
+    options.input_info.pixel = &input;
+    const auto result = RecompileForTest(params.code, options);
+    Check(SpirvContainsExecutionMode(result.spirv, ExecutionModeEarlyFragmentTests) ==
+              early_tests,
+          "pixel depth ordering did not match DB_SHADER_CONTROL");
+    Check((SpirvInstructionOpcodeCount(result.spirv, 252) != 0) == kill,
+          "pixel discard did not match the valid-mask export");
+    if (!kill) {
+      Check(DisassembleSpirvBinary(result.spirv).find("pixel_valid_mask_active") ==
+                std::string::npos,
+            "ordinary pixel shader allocated pixel-valid state");
+    }
+    CheckSpirvBinaryValidates(result.spirv);
+  }
 }
 
 void TestNewShaderRecompilerNativeBindingPlan() {
@@ -11116,7 +11134,7 @@ void TestNewShaderRecompilerNativeBindingPlan() {
   const auto bindings = result.program.bindings;
   result.program.bindings = {};
   result.program.info.buffers[0].descriptor_index = UINT32_MAX;
-  Check(ShaderRecompiler::Spirv::EmitProgram(result.program, options.input_info, 0, {}, true) ==
+  Check(ShaderRecompiler::Spirv::EmitProgram(result.program, options.input_info, {}, {}, true) ==
                 result.spirv &&
             result.program.bindings == bindings &&
             result.program.info.buffers[0].descriptor_index == 0,
@@ -11247,7 +11265,7 @@ void TestTypedDescriptorRealWideMoveTranslation() {
 
 void TestComputeImageFill() {
   using namespace ShaderRecompiler::IR;
-  // Captured GTA3 stencil clear: one scalar load and one IMAGE_STORE, with
+  // A stencil clear: one scalar load and one IMAGE_STORE, with
   // x/y = local + 8 * group and array layer = group.z.
   const uint32_t shader[] = {
       0xd7460000u, 0x0401060cu, 0xf4201a84u, 0xfa000000u,
@@ -11641,6 +11659,71 @@ void TestUniformSelectedWritableDescriptor() {
               descriptor[2] == 14u && descriptor[3] == 0x16204u,
           "uniform writable descriptor lost its branch, carry, or post-merge stride");
   }
+}
+
+void TestGuardedScalarDescriptor() {
+  using namespace ShaderRecompiler::IR;
+  // The counter's optional base and its atomic are gated by two compares of the saved flag.
+  std::vector<uint32_t> shader{
+      EncodeSmem0(0, 10, 0), (125u << 25u) | 0x18u,
+      EncodeSop1(0x04, 4, 128),                // s_mov_b64 s[4:5], 0
+      EncodeSopc(0x07, 128, 10), EncodeSopp(0x04, 2),
+      EncodeSmem0(1, 4, 0), (125u << 25u) | 0x50u,
+      EncodeSop1(0x1d, 5, 146),                // s_bitset1_b32 s5, 18
+      EncodeSMovB32(6, 144), EncodeSMovB32(7, 255), 0x16204u,
+      EncodeSopc(0x07, 128, 10), EncodeSopp(0x04, 8),
+      EncodeVopc(0xc2, 128, 0),                // v_cmp_eq_u32 vcc, 0, v0
+      EncodeSop1(0x24, 12, 106),               // s_and_saveexec_b64 s[12:13], vcc
+      EncodeSopp(0x08, 2),                     // s_cbranch_execz restore
+      EncodeMubuf0(0x32), EncodeMubuf1(0, 1, 0),
+      EncodeSop1(0x04, 126, 12),               // s_mov_b64 exec, s[12:13]
+      EncodeMubuf0(0x32), EncodeMubuf1(0, 1, 0), EncodeSopp(0x01)};
+  std::array<uint32_t, 2> user_data{0x1000u, 0u};
+  auto options = MakeCompileOptions(ShaderType::Compute);
+  options.user_data = user_data;
+  auto translated = ShaderRecompiler::TranslateProgram(shader, options);
+  auto plan = ExtractResourcePlan(translated.program);
+  Check(plan.info.buffers.size() == 1u && plan.info.buffers[0].written,
+        "guarded atomic lost its direct buffer binding");
+  struct Memory { uint32_t enabled; uint32_t base_reads; } memory{};
+  FakeGuestMemory fake(+[](void *data, uint64_t address, std::span<uint32_t> words) {
+    auto &memory = *static_cast<Memory *>(data);
+    if (address == 0x1018u) {
+      words[0] = memory.enabled;
+      return true;
+    }
+    if (address != 0x1050u && address != 0x1054u) return false;
+    ++memory.base_reads;
+    words[0] = address == 0x1050u ? 0x5000u : 1u;
+    return memory.enabled != 0u;
+  }, &memory);
+  ResourceSnapshot snapshot;
+  ResourceSpecialization specialization;
+  for (const uint32_t enabled : {0u, 1u, 0u}) {
+    memory = {enabled, 0u};
+    Check(MaterializeResources(plan, {.user_data = user_data}, snapshot, specialization) &&
+              memory.base_reads == 2u * enabled,
+          "guarded atomic read an inactive base or lost its enabled address");
+    const auto &words = snapshot.buffers[0].dwords;
+    Check(enabled ? words[0] == 0x5000u && words[1] == 0x40001u &&
+                        words[2] == 16u && words[3] == 0x16204u
+                  : words[0] == 0u,
+          "guarded atomic used the wrong V# source");
+  }
+#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
+  auto unguarded = shader;
+  unguarded.insert(unguarded.end() - 1, {EncodeMubuf0(0x32), EncodeMubuf1(0, 1, 0)});
+  ExpectFatal([&] { ShaderRecompiler::TranslateProgram(unguarded, options); },
+              "unguarded use shared a conditional buffer binding");
+  auto address_write = shader;
+  address_write.insert(address_write.end() - 1,
+                       {EncodeFlat0(0x1c, 2, 0), EncodeFlat1(0, 0x7d, 3, 0)});
+  ExpectFatal([&] { ShaderRecompiler::TranslateProgram(address_write, options); },
+              "ungated address writes allowed host reads of an optional base");
+  shader.insert(shader.begin() + 11, {EncodeSmem0(0, 10, 0), (125u << 25u) | 0x18u});
+  ExpectFatal([&] { ShaderRecompiler::TranslateProgram(shader, options); },
+              "a second load from the flag address was mistaken for the original SSA value");
+#endif
 }
 
 void TestUniformSelectedDescriptorLoadAddress() {
@@ -12698,36 +12781,40 @@ void TestGraphicsPushConstantPlacement() {
   options.input_info.pixel = &pixel_info;
   options.user_data = user_data;
 
-  constexpr uint32_t PushDataStart = 7;
-  auto placed =
-      RecompileForTest(shader, options, PushDataStart);
+  using ShaderRecompiler::IR::PushData;
+  auto placed = RecompileForTest(shader, options, {.begin = 7});
   Check(placed.program.bindings.UsesPushData() &&
-            placed.program.bindings.push_data_start_dword == PushDataStart &&
+            placed.program.bindings.push_data_start_dword == 28 &&
             placed.program.bindings.descriptor_counts[static_cast<size_t>(BindingKind::ShaderData)] == 0,
-        "pixel shader did not use its assigned shared push-data position");
+        "pixel shader data did not take the end of the push space");
   Check(SpirvHasMemberDecorationValue(placed.spirv, OffsetDecoration, 0),
         "SPIR-V push-data block did not use the canonical zero base");
   CheckSpirvBinaryValidates(placed.spirv);
+  PushData::Window window{.begin = 7};
+  placed.program.bindings.AdvancePushData(window, ShaderType::Pixel);
+  Check(window.StartFor(21, ShaderType::Vertex) == 7 &&
+            window.StartFor(22, ShaderType::Vertex) == PushData::NoStart,
+        "pixel shader data moved the vertex stages' start or let them overlap it");
 
-  auto exact = RecompileForTest(shader, options, 28);
+  auto exact = RecompileForTest(shader, options, {.begin = 28});
   Check(exact.program.bindings.UsesPushData() &&
             exact.program.bindings.push_data_start_dword == 28 &&
             exact.program.bindings.ShaderDataDwords() == 4,
         "exact-fit shader data did not use the remaining push space");
-  uint32_t cursor = 28;
-  exact.program.bindings.AdvancePushData(cursor);
-  Check(cursor == 32, "exact-fit shader data advanced the cursor incorrectly");
+  window = {.begin = 28};
+  exact.program.bindings.AdvancePushData(window, ShaderType::Pixel);
+  Check(window.begin == 28 && window.end == 28, "exact-fit shader data left push space free");
   CheckSpirvBinaryValidates(exact.spirv);
 
-  auto spill = RecompileForTest(shader, options, 29);
-  auto full = RecompileForTest(shader, options, 32);
+  auto spill = RecompileForTest(shader, options, {.begin = 29});
+  auto full = RecompileForTest(shader, options, {.begin = 32});
   Check(!spill.program.bindings.UsesPushData() &&
             spill.program.bindings.descriptor_counts[static_cast<size_t>(BindingKind::ShaderData)] == 1 &&
             spill.program.bindings == full.program.bindings && spill.spirv == full.spirv,
         "insufficient push space did not produce canonical storage-backed data");
-  cursor = 29;
-  spill.program.bindings.AdvancePushData(cursor);
-  Check(cursor == 29, "spilled shader data consumed push space");
+  window = {.begin = 29};
+  spill.program.bindings.AdvancePushData(window, ShaderType::Pixel);
+  Check(window.begin == 29 && window.end == 32, "spilled shader data consumed push space");
   CheckSpirvBinaryValidates(spill.spirv);
 }
 
@@ -13293,7 +13380,7 @@ void CheckSpirvBlockSourceMapping(TestCompileResult &result) {
             SpirvInstructionOpcodeCount(plain, spv::OpName) == 0,
         "default emission unexpectedly contains debug info");
   const auto mapped =
-      Spirv::EmitProgram(result.program, options.input_info, 0, {}, true);
+      Spirv::EmitProgram(result.program, options.input_info, {}, {}, true);
   Check(SpirvInstructionOpcodeCount(mapped, spv::OpName) != 0,
         "debug emission omitted names");
   CheckSpirvBinaryValidates(mapped);
@@ -13764,12 +13851,13 @@ int main() {
   TestRenderTargetReverseExportMapping();
   TestBlendMappingClassification();
   TestLogicalAlphaBlendExport();
-  TestNewShaderRecompilerEarlyZDisabledWhenPixelKillEnabled();
+  TestNewShaderRecompilerPixelDepthOrder();
   TestTypedDescriptorRealWideMoveTranslation();
   TestComputeImageFill();
   TestPatternFill();
   TestGpuProducedWritableDescriptor();
   TestUniformSelectedWritableDescriptor();
+  TestGuardedScalarDescriptor();
   TestUniformSelectedDescriptorLoadAddress();
   TestBoundedScalarMaterialImageKeys();
   TestImmutableDescriptorPredicate();
