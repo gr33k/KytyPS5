@@ -164,7 +164,7 @@ public:
 	static void*    GetThreadTcb();
 	static void     SetThreadTcb(void* tcb);
 	static uint8_t* TlsGetAddr(Program* program);
-	static void     PatchGuestCode(Program* program, uint64_t address, uint64_t size);
+	static void     PatchGuestCode(uint64_t address, uint64_t size);
 
 	void StackTrace(uint64_t frame_ptr, uint64_t stack_ptr);
 

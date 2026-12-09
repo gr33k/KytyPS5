@@ -821,7 +821,7 @@ bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size) {
 
 uint64_t TryClampRangeSize(uint64_t vaddr, uint64_t size) {
 	std::shared_lock state(g_memory_state_mutex);
-	return g_virtual_ranges != nullptr ? g_virtual_ranges->ClampRangeSize(vaddr, size) : 0;
+	return g_virtual_ranges != nullptr ? g_virtual_ranges->ClampRangeSize(vaddr, size, false) : 0;
 }
 
 void ReadGuestMemory(uint64_t vaddr, void* data, uint64_t size) {
