@@ -103,6 +103,7 @@ static void PrintUsage() {
 	::printf("  --skip-notice-screen                 Skip startup logos and notices in supported games.\n");
 	::printf("  --launch-activity <id>               Launch into this activity (1-32 printable ASCII chars).\n");
 	::printf("  --install-pkg <pkg>                  Parse/extract a PS4/PS5 .pkg, then exit.\n");
+	::printf("  --install-pkg-dir <dir>              Output folder for --install-pkg (default: ./pkg_out).\n");
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	::printf("  --redzone                            Protect the guest SysV red zone.\n");
 #endif
@@ -343,6 +344,9 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 				return false;
 			}
 			options.install_pkg = path;
+		} else if (arg == "--install-pkg-dir") {
+			value = Common::FixFilenameSlash(value);
+			options.install_pkg_dir = Common::PathFromUtf8(value);
 		} else if (arg == "--screen-width") {
 			if (!ParseUint32(value, options.config.screen_width) ||
 			    options.config.screen_width == 0) {
@@ -525,12 +529,17 @@ static int Main(int argc, char* argv[]) {
 			         "extracted game folder.)\n");
 			return 2;
 		}
-		const auto out_dir = (std::filesystem::current_path() / "pkg_out").string();
+		const std::filesystem::path out_dir =
+		    options.install_pkg_dir.empty()
+		        ? std::filesystem::current_path() / "pkg_out"
+		        : options.install_pkg_dir;
 		{
+			// Clear a previous extraction; never the caller's whole folder.
 			std::error_code clean_ec;
-			std::filesystem::remove_all(out_dir, clean_ec);
+			std::filesystem::remove_all(out_dir / "pfs_files", clean_ec);
 		}
-		const uint32_t n = Libs::Firmware::PkgParser::ExtractAll(pr, options.install_pkg.string(), out_dir);
+		const uint32_t n =
+		    Libs::Firmware::PkgParser::ExtractAll(pr, options.install_pkg.string(), out_dir.string());
 		if (n == 0) {
 			::printf("PKG_ERROR_EMPTY\n");
 			::printf("PKG '%s' produced no files (extraction failed).\n", pr.content_id.c_str());
@@ -539,7 +548,7 @@ static int Main(int argc, char* argv[]) {
 		::printf("PKG_CONTENT_ID=%s\n", pr.content_id.c_str());
 		::printf("PKG_EXTRACTED=%u\n", n);
 		::printf("PKG '%s' parsed OK. Extracted %u file(s) to %s\n",
-		         pr.content_id.c_str(), n, out_dir.c_str());
+		         pr.content_id.c_str(), n, out_dir.string().c_str());
 		if (!pr.files.empty()) {
 			::printf("File entries found: %zu\n", pr.files.size());
 			for (const auto& fe : pr.files) {

@@ -45,6 +45,7 @@
 #include <QObject>
 #include <QPointer>
 #include <QProcess>
+#include <QProgressDialog>
 #include <QRadioButton>
 #include <QRegularExpression>
 #include <QSettings>
@@ -1083,12 +1084,14 @@ void MainDialogPrivate::InstallPackage() {
 		return;
 	}
 
-	// Run the emulator with --install-pkg to extract the package. The emulator writes
-	// to <cwd>/pkg_out, so run it from the chosen extraction folder.
+	// Run the emulator with --install-pkg to extract the package into the chosen
+	// folder. Keep the working directory at the emulator's own folder, exactly
+	// like a normal game launch, and pass the destination explicitly.
 	QProcess install_process;
 	install_process.setProgram(interpreter);
-	install_process.setArguments(QStringList { QStringLiteral("--install-pkg"), pkg_path });
-	install_process.setWorkingDirectory(extract_dir);
+	install_process.setArguments(QStringList { QStringLiteral("--install-pkg"), pkg_path,
+	                                           QStringLiteral("--install-pkg-dir"), extract_dir });
+	install_process.setWorkingDirectory(QFileInfo(interpreter).absoluteDir().path());
 	install_process.setProcessChannelMode(QProcess::MergedChannels);
 #if defined(_WIN32)
 	install_process.setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments* args) {
@@ -1096,20 +1099,63 @@ void MainDialogPrivate::InstallPackage() {
 	});
 #endif
 
-	if (!install_process.waitForStarted(10000)) {
-		QMessageBox::critical(m_main_dialog, tr("Install Package"),
-		                      tr("Failed to start emulator:\n%1\n\n%2")
-		                          .arg(install_process.program(), install_process.errorString()));
+	// Extraction of large packages takes minutes, so run asynchronously behind a
+	// busy dialog and show the parser's progress lines.
+	QString install_output;
+	QProgressDialog progress(
+	    tr("Extracting package...\nThis can take a while for large packages."),
+	    tr("Cancel"), 0, 0, m_main_dialog);
+	progress.setWindowTitle(tr("Install Package"));
+	progress.setWindowModality(Qt::WindowModal);
+	progress.setMinimumDuration(0);
+	progress.setAutoClose(false);
+
+	connect(&install_process, &QProcess::readyReadStandardOutput, &progress, [&]() {
+		const auto chunk = install_process.readAllStandardOutput();
+		install_output += QString::fromLocal8Bit(chunk.constData(), chunk.size());
+		const auto lines = install_output.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+		if (!lines.isEmpty() && lines.last().startsWith(QStringLiteral("KYTY_PROGRESS="))) {
+			progress.setLabelText(tr("Extracting package...\n%1").arg(lines.last()));
+		}
+	});
+	connect(&install_process,
+	        qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
+	        &progress, &QProgressDialog::accept);
+	connect(&install_process, &QProcess::errorOccurred, &progress,
+	        [&progress](QProcess::ProcessError error) {
+		        if (error == QProcess::FailedToStart) {
+			        progress.close();
+		        }
+	        });
+	connect(&progress, &QProgressDialog::canceled, &install_process, &QProcess::kill);
+
+	install_process.start();
+	progress.exec();
+
+	if (install_process.error() == QProcess::FailedToStart) {
+		QMessageBox::critical(
+		    m_main_dialog, tr("Install Package"),
+		    tr("Failed to start emulator:\n%1\n\nArguments: %2\nWorking folder: %3\n\n%4")
+		        .arg(install_process.program(),
+		             install_process.arguments().join(QLatin1Char(' ')),
+		             QDir::toNativeSeparators(install_process.workingDirectory()),
+		             install_process.errorString()));
 		return;
 	}
-
-	install_process.waitForFinished(300000); // up to 5 minutes for large packages
-	const auto output = install_process.readAllStandardOutput();
+	if (install_process.state() != QProcess::NotRunning) {
+		install_process.kill();
+		install_process.waitForFinished(5000);
+		install_output += QString::fromLocal8Bit(
+		    install_process.readAllStandardOutput().constData());
+		QMessageBox::warning(m_main_dialog, tr("Install Package"),
+		                     tr("Package installation was cancelled or did not finish."));
+		return;
+	}
+	install_output += QString::fromLocal8Bit(install_process.readAllStandardOutput().constData());
 
 	QString content_id;
 	int     extracted = 0;
-	const auto text = QString::fromLocal8Bit(output.constData(), output.size());
-	for (const auto& line: text.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
+	for (const auto& line: install_output.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
 		if (line.startsWith(QStringLiteral("PKG_CONTENT_ID="))) {
 			content_id = line.mid(QStringLiteral("PKG_CONTENT_ID=").length()).trimmed();
 		} else if (line.startsWith(QStringLiteral("PKG_EXTRACTED="))) {
@@ -1125,14 +1171,21 @@ void MainDialogPrivate::InstallPackage() {
 		} else {
 			reason = tr("Extraction failed (exit code %1).").arg(install_process.exitCode());
 		}
+		// Include the tail of the emulator output so the failure is diagnosable.
+		auto tail_lines = install_output.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+		while (tail_lines.size() > 12) {
+			tail_lines.removeFirst();
+		}
+		if (!tail_lines.isEmpty()) {
+			reason += QStringLiteral("\n\n") + tail_lines.join(QLatin1Char('\n'));
+		}
 		QMessageBox::critical(m_main_dialog, tr("Install Package"), reason);
 		return;
 	}
 
-	// The emulator extracts into <cwd>/pkg_out/pfs_files. Give each install its own
-	// per-game folder so a later install never deletes an earlier game.
-	const auto pkg_out = QFileInfo(install_process.workingDirectory(),
-	                               QStringLiteral("pkg_out/pfs_files"));
+	// The emulator extracts into <install-pkg-dir>/pfs_files. Give each install its
+	// own per-game folder so a later install never deletes an earlier game.
+	const auto pkg_out = QFileInfo(extract_dir, QStringLiteral("pfs_files"));
 	if (!pkg_out.exists() || !pkg_out.isDir()) {
 		QMessageBox::critical(m_main_dialog, tr("Install Package"),
 		                      tr("Extraction did not produce a usable game folder."));
@@ -1164,11 +1217,6 @@ void MainDialogPrivate::InstallPackage() {
 		                          .arg(QString::fromStdString(mv_ec.message())));
 		return;
 	}
-	std::filesystem::remove(std::filesystem::path(
-	                            QFileInfo(install_process.workingDirectory(), QStringLiteral("pkg_out"))
-	                                .absoluteFilePath()
-	                                .toStdWString()),
-	                        rm_ec);
 
 	// Add the game folder as a game directory if not already present.
 	const auto normalized = QDir::cleanPath(QDir::fromNativeSeparators(game_folder));
