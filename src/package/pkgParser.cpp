@@ -441,6 +441,7 @@ struct ScanImage {
     uint64_t base   = 0;  // absolute file offset of block 0
     uint64_t limit  = 0;  // absolute offset past readable region
     uint64_t sb_abs = 0;  // absolute offset of the superblock
+    uint64_t table_start = 0; // absolute offset of the first inode record
     uint32_t version = 0;
     uint32_t mode    = 0;
     uint32_t bsize   = 0;
@@ -645,6 +646,7 @@ bool ScanLocateTable(ScanImage& img) {
                 if ((ino.mode & 0xF000) != INODE_MODE_DIR && ino.mode != 3) continue;
                 if (dir_blk != UINT64_MAX && ScanRootRefsBlock(img, ino, dir_blk)) {
                     img.stride = stride;
+                    img.table_start = off;
                     img.inode_abs.clear();
                     img.inode_abs[0] = dir_blk; // keep dir block cache
                     for (const auto& kv2 : cand) img.inode_abs[kv2.first] = kv2.second;
@@ -660,11 +662,27 @@ bool ScanLocateTable(ScanImage& img) {
 
 bool ScanGetInode(ScanImage& img, uint32_t num, ScanInodeInfo& out) {
     auto it = img.inode_abs.find(num);
-    if (it == img.inode_abs.end()) return false;
-    std::vector<uint8_t> rec(img.stride);
-    if (!ScanRead(img, it->second, img.stride, rec.data())) return false;
-    out = ScanParseRec(rec.data(), img.stride);
-    return true;
+    if (it != img.inode_abs.end()) {
+        std::vector<uint8_t> rec(img.stride);
+        if (!ScanRead(img, it->second, img.stride, rec.data())) return false;
+        out = ScanParseRec(rec.data(), img.stride);
+        return true;
+    }
+    // Dense-table fallback: record N-1 of the table is inode N when the table is
+    // packed consecutively. Validate the record's own number before trusting it.
+    if (img.stride != 0 && img.table_start != 0) {
+        const uint64_t off = img.table_start + static_cast<uint64_t>(num - 1) * img.stride;
+        std::vector<uint8_t> rec(img.stride);
+        if (ScanRead(img, off, img.stride, rec.data())) {
+            auto ino = ScanParseRec(rec.data(), img.stride);
+            if (ino.number == num && ScanInodeSane(img, ino)) {
+                img.inode_abs[num] = off;
+                out = ino;
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 uint32_t ScanWriteFile(ScanImage& img, const ScanInodeInfo& ino, const std::string& out_path) {
@@ -921,7 +939,7 @@ uint32_t ScanCarveGame(const std::string& pkg_path, uint64_t seg_base, uint64_t 
             }
             if (json_off != UINT64_MAX && png_off != UINT64_MAX) { /* keep scanning for a larger ELF */ }
         }
-        pos += got - 64;
+        pos += got > 64 ? got - 64 : got;
     }
 
     uint32_t n = 0;
@@ -1121,16 +1139,27 @@ uint32_t PkgParser::ExtractAll(const PkgParseResult& result,
                                  result.pfs_segment_size, result.pfs_image_offset, output_dir);
     }
 
-    if (!result.is_finalized_image && result.body_size == 0) {
-        LOGF("PKG: cannot extract - body is empty, nothing to extract");
+    // Every extraction path writes the game tree to <output_dir>/pfs_files so the
+    // launcher always finds the same layout.
+    const std::string game_out = (std::filesystem::path(output_dir) / "pfs_files").string();
+    std::error_code   ec;
+    std::filesystem::create_directories(game_out, ec);
+    if (ec) {
+        LOGF("PKG: failed to create output directory: %s", game_out.c_str());
         return 0;
     }
 
-    // Create output directory
-    std::error_code ec;
-    std::filesystem::create_directories(output_dir, ec);
-    if (ec) {
-        LOGF("PKG: failed to create output directory: %s", output_dir.c_str());
+    // FIH package whose PFS superblock sits at the segment start: walk the segment.
+    if (result.is_finalized_image) {
+        const uint64_t seg_end = result.pfs_segment_offset + result.pfs_segment_size;
+        const uint32_t n = ScanExtractImage(pkg_path, result.pfs_segment_offset, seg_end,
+                                            result.pfs_image_offset, game_out);
+        if (n > 0) return n;
+        return ScanCarveGame(pkg_path, result.pfs_segment_offset, seg_end, output_dir);
+    }
+
+    if (result.body_size == 0) {
+        LOGF("PKG: cannot extract - body is empty, nothing to extract");
         return 0;
     }
 
@@ -1142,22 +1171,22 @@ uint32_t PkgParser::ExtractAll(const PkgParseResult& result,
 
     // For non-FIH packages, try the PFS scan-based extractor directly on the body.
     // The body may contain a PFS image at body_offset + body_size (or somewhere
-    // inside the body). We scan for the superblock magic and extract.
-    uint64_t pfs_offset = result.pfs_image_offset;
+    // inside the body). We scan for the superblock magic and extract. PFS block
+    // pointers are relative to the image's own superblock, so the image base is
+    // the superblock offset, not the body offset.
+    std::error_code size_ec;
+    const uint64_t  file_size = std::filesystem::file_size(pkg_path, size_ec);
+    uint64_t        pfs_offset = result.pfs_image_offset;
     if (pfs_offset == 0 && result.body_size > 0) {
-        // Scan the body region for PFS superblock magic
         ScanImage dummy{};
         pfs_offset = ScanFindSuperblock(dummy, pkg_path,
                                          result.body_offset,
                                          result.body_offset + result.body_size);
     }
 
-    if (pfs_offset != 0 && pfs_offset != UINT64_MAX) {
-        // We found a PFS superblock - try scan-based extraction
-        ScanImage dummy{};
-        const uint64_t scan_limit = result.body_offset + result.body_size;
-        const uint32_t n = ScanExtractImage(pkg_path, result.body_offset, scan_limit,
-                                             pfs_offset, output_dir);
+    if (pfs_offset != 0 && pfs_offset != UINT64_MAX && !size_ec) {
+        const uint32_t n = ScanExtractImage(pkg_path, pfs_offset, file_size,
+                                             pfs_offset, game_out);
         if (n > 0) return n;
     }
 

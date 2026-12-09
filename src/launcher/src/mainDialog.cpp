@@ -23,6 +23,7 @@
 #include <QDialog>
 #include <QDesktopServices>
 #include <QDir>
+#include <QDirIterator>
 #include <QElapsedTimer>
 #include <QEvent>
 #include <QFile>
@@ -1180,6 +1181,26 @@ void MainDialogPrivate::InstallPackage() {
 	}
 	if (!already) {
 		m_ui->widget->AddGameDirectory(game_folder);
+	}
+
+	// The library only lists folders that contain a launchable eboot.bin. Check
+	// before telling the user the game was added.
+	bool has_eboot = false;
+	{
+		QDirIterator it(game_folder, {QStringLiteral("eboot.bin")}, QDir::Files,
+		                QDirIterator::Subdirectories);
+		has_eboot = it.hasNext();
+	}
+	if (!has_eboot) {
+		QMessageBox::warning(
+		    m_main_dialog, tr("Package Installed"),
+		    tr("Package \"%1\" was extracted (%2 file(s)) to:\n%3\n\n"
+		       "No eboot.bin was found, so the game cannot be launched from the list.")
+		        .arg(content_id.isEmpty() ? QFileInfo(pkg_path).baseName() : content_id)
+		        .arg(extracted)
+		        .arg(QDir::toNativeSeparators(game_folder)));
+		m_ui->widget->ScanGameDirectory();
+		return;
 	}
 
 	QMessageBox::information(
