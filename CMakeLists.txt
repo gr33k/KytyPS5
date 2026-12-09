@@ -192,6 +192,7 @@ option(KYTY_BUILD_LAUNCHER "Build Qt launcher" ON)
 config_compiler_and_linker()
 
 add_subdirectory("${KYTY_THIRD_PARTY_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/3rdparty")
+add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/3rdparty/zlib" "${CMAKE_CURRENT_BINARY_DIR}/3rdparty/zlib")
 if(TARGET OpenAL AND CLANG)
 	function(kyty_patch_openal_source rel_path out_name search_str replace_str)
 		set(_orig "${KYTY_THIRD_PARTY_DIR}/openal-soft/${rel_path}")
@@ -240,6 +241,7 @@ if(TARGET OpenAL AND CLANG)
 	endif()
 endif()
 add_subdirectory("${KYTY_SOURCE_DIR}/common" "${CMAKE_CURRENT_BINARY_DIR}/common")
+add_subdirectory("${KYTY_SOURCE_DIR}/package" "${CMAKE_CURRENT_BINARY_DIR}/src/package")
 
 file(GLOB kyty_emulator_src CONFIGURE_DEPENDS
 	"${KYTY_SOURCE_DIR}/libs/*.cpp"
@@ -459,7 +461,7 @@ endfunction()
 
 # kyty_emulator and its tests link one compiled copy of the emulator sources.
 add_library(kyty_emulator_core OBJECT ${kyty_emulator_src})
-target_link_libraries(kyty_emulator_core PUBLIC ${kyty_emulator_link_libraries})
+target_link_libraries(kyty_emulator_core PUBLIC ${kyty_emulator_link_libraries} pkg_parser)
 target_include_directories(kyty_emulator_core PUBLIC ${inc_headers})
 configure_macos_guest_address_space(kyty_emulator_core)
 

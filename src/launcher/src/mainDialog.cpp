@@ -26,6 +26,7 @@
 #include <QElapsedTimer>
 #include <QEvent>
 #include <QFile>
+#include <QFileDialog>
 #include <QFileInfo>
 #include <QIODevice>
 #include <QKeySequence>
@@ -58,6 +59,7 @@
 #include <QtCore>
 
 #include <cstdint>
+#include <filesystem>
 
 #include "ui_main_dialog.h"
 
@@ -85,6 +87,7 @@ constexpr char SETTINGS_MAIN_LAST_GEOMETRY[] = "geometry";
 constexpr char SETTINGS_MAIN_LAST_STATE[]    = "state";
 constexpr char SETTINGS_CHECK_UPDATES[]      = "check_updates_on_startup";
 constexpr char SETTINGS_THEME[]              = "theme";
+constexpr char SETTINGS_PKG_INSTALL_PATH[]   = "pkg_install_path";
 
 class MainDialogPrivate: public QObject {
 	Q_OBJECT
@@ -106,6 +109,7 @@ public:
 	void Update();
 	void FindInterpreter();
 	void Run(const QString& activity);
+	void InstallPackage();
 
 	[[nodiscard]] const QString& GetInterpreter() const { return m_interpreter; }
 
@@ -120,6 +124,7 @@ private:
 	static QByteArray g_last_state;
 	static bool       g_check_updates_on_startup;
 	static int        g_theme;
+	static QString    g_pkg_install_path;
 
 	Ui::MainDialog* m_ui             = {nullptr};
 	MainDialog*     m_main_dialog    = nullptr;
@@ -142,6 +147,7 @@ private:
 	QAction*  m_action_inputs        = nullptr;
 	QAction*  m_action_run           = nullptr;
 	QAction*  m_action_add_folder    = nullptr;
+	QAction*  m_action_install_pkg   = nullptr;
 	QAction*  m_action_edit          = nullptr;
 	QAction*  m_action_delete        = nullptr;
 	QAction*  m_action_open_folder   = nullptr;
@@ -161,6 +167,7 @@ QByteArray MainDialogPrivate::g_last_geometry;
 QByteArray MainDialogPrivate::g_last_state;
 bool       MainDialogPrivate::g_check_updates_on_startup = true;
 int        MainDialogPrivate::g_theme                    = 0;
+QString    MainDialogPrivate::g_pkg_install_path;
 
 MainDialog::MainDialog(QWidget* parent): QMainWindow(parent), m_p(new MainDialogPrivate(this)) {
 	m_p->Setup(this);
@@ -265,6 +272,11 @@ void MainDialogPrivate::BuildChrome() {
 	        &ConfigurationListWidget::edit_global_settings);
 	m_action_add_folder = action_add_folder;
 
+	m_action_install_pkg = new QAction(
+	    QIcon(QStringLiteral(":/icons/package.svg")), tr("&Install Package (.pkg)..."), window);
+	m_action_install_pkg->setStatusTip(tr("Install a PS4/PS5 .pkg package and add it to the game list"));
+	connect(m_action_install_pkg, &QAction::triggered, this, &MainDialogPrivate::InstallPackage);
+
 	auto* action_rescan = new QAction(QIcon(QStringLiteral(":/icons/refresh.svg")),
 	                                  tr("&Rescan Game List"), window);
 	action_rescan->setShortcuts(QKeySequence::Refresh);
@@ -365,6 +377,7 @@ void MainDialogPrivate::BuildChrome() {
 
 	auto* menu_file = window->menuBar()->addMenu(tr("&File"));
 	menu_file->addAction(action_add_folder);
+	menu_file->addAction(m_action_install_pkg);
 	menu_file->addAction(action_rescan);
 	menu_file->addSeparator();
 	menu_file->addAction(action_exit);
@@ -390,6 +403,20 @@ void MainDialogPrivate::BuildChrome() {
 	auto* menu_tools = window->menuBar()->addMenu(tr("&Tools"));
 	menu_tools->addAction(action_global);
 	menu_tools->addAction(action_inputs);
+
+	auto* action_pkg_folder = new QAction(tr("Set Package Install &Folder..."), window);
+	action_pkg_folder->setStatusTip(
+	    tr("Choose where installed packages are extracted and added from"));
+	connect(action_pkg_folder, &QAction::triggered, this, [this]() {
+		const auto dir = QFileDialog::getExistingDirectory(
+		    m_main_dialog, tr("Select package install folder"),
+		    g_pkg_install_path.isEmpty() ? QDir::homePath() : g_pkg_install_path);
+		if (!dir.isEmpty()) {
+			g_pkg_install_path = dir;
+			m_ui->widget->WriteSettings();
+		}
+	});
+	menu_tools->addAction(action_pkg_folder);
 
 	auto* menu_view = window->menuBar()->addMenu(tr("&View"));
 	menu_view->addAction(action_find);
@@ -541,6 +568,9 @@ void MainDialogPrivate::UpdateToolbarIcons() {
 	}
 	if (m_action_add_folder != nullptr) {
 		m_action_add_folder->setIcon(tinted(QStringLiteral(":/icons/folder.svg")));
+	}
+	if (m_action_install_pkg != nullptr) {
+		m_action_install_pkg->setIcon(tinted(QStringLiteral(":/icons/package.svg")));
 	}
 
 	if (m_action_rescan != nullptr) {
@@ -944,6 +974,9 @@ void MainDialogPrivate::WriteSettings(QSettings& s) {
 	}
 	s.setValue(SETTINGS_CHECK_UPDATES, g_check_updates_on_startup);
 	s.setValue(SETTINGS_THEME, g_theme);
+	if (!g_pkg_install_path.isEmpty()) {
+		s.setValue(SETTINGS_PKG_INSTALL_PATH, g_pkg_install_path);
+	}
 
 	s.endGroup();
 }
@@ -958,6 +991,7 @@ void MainDialogPrivate::ReadSettings(QSettings& s) {
 	if (g_theme < 0 || g_theme > 2) {
 		g_theme = 0;
 	}
+	g_pkg_install_path = s.value(SETTINGS_PKG_INSTALL_PATH).toString();
 	LauncherTheme::ApplyTheme(static_cast<LauncherTheme::Theme>(g_theme));
 
 	s.endGroup();
@@ -1004,6 +1038,159 @@ void MainDialogPrivate::Run(const QString& activity) {
 	}
 
 	Update();
+}
+
+void MainDialogPrivate::InstallPackage() {
+	if (m_process.state() != QProcess::NotRunning) {
+		QMessageBox::warning(m_main_dialog, tr("Install Package"),
+		                     tr("The emulator is currently running a game. Wait for it to finish first."));
+		return;
+	}
+
+	// Select the .pkg file to install.
+	const auto pkg_path = QFileDialog::getOpenFileName(
+	    m_main_dialog, tr("Select PS4/PS5 Package (.pkg)"),
+	    QDir::homePath(), tr("Package Files (*.pkg);;All Files (*)"));
+	if (pkg_path.isEmpty()) {
+		return;
+	}
+
+	// Determine the extraction destination.
+	QString extract_dir = g_pkg_install_path;
+	if (extract_dir.isEmpty()) {
+		extract_dir = QFileDialog::getExistingDirectory(
+		    m_main_dialog, tr("Select folder to extract package into"),
+		    QDir::homePath());
+		if (extract_dir.isEmpty()) {
+			return;
+		}
+		// Remember the chosen path for next time.
+		g_pkg_install_path = extract_dir;
+		m_ui->widget->WriteSettings();
+	}
+
+	QDir extract_qdir(extract_dir);
+	if (!extract_qdir.exists() && !extract_qdir.mkpath(QStringLiteral("."))) {
+		QMessageBox::critical(m_main_dialog, tr("Install Package"),
+		                      tr("Cannot create extraction folder:\n%1").arg(extract_dir));
+		return;
+	}
+
+	const auto interpreter = GetInterpreter();
+	if (interpreter.isEmpty()) {
+		QMessageBox::critical(m_main_dialog, tr("Error"), tr("Invalid emulator configuration"));
+		return;
+	}
+
+	// Run the emulator with --install-pkg to extract the package. The emulator writes
+	// to <cwd>/pkg_out, so run it from the chosen extraction folder.
+	QProcess install_process;
+	install_process.setProgram(interpreter);
+	install_process.setArguments(QStringList { QStringLiteral("--install-pkg"), pkg_path });
+	install_process.setWorkingDirectory(extract_dir);
+	install_process.setProcessChannelMode(QProcess::MergedChannels);
+#if defined(_WIN32)
+	install_process.setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments* args) {
+		args->flags |= static_cast<uint32_t>(CREATE_NO_WINDOW);
+	});
+#endif
+
+	if (!install_process.waitForStarted(10000)) {
+		QMessageBox::critical(m_main_dialog, tr("Install Package"),
+		                      tr("Failed to start emulator:\n%1\n\n%2")
+		                          .arg(install_process.program(), install_process.errorString()));
+		return;
+	}
+
+	install_process.waitForFinished(300000); // up to 5 minutes for large packages
+	const auto output = install_process.readAllStandardOutput();
+
+	QString content_id;
+	int     extracted = 0;
+	const auto text = QString::fromLocal8Bit(output.constData(), output.size());
+	for (const auto& line: text.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
+		if (line.startsWith(QStringLiteral("PKG_CONTENT_ID="))) {
+			content_id = line.mid(QStringLiteral("PKG_CONTENT_ID=").length()).trimmed();
+		} else if (line.startsWith(QStringLiteral("PKG_EXTRACTED="))) {
+			extracted = line.mid(QStringLiteral("PKG_EXTRACTED=").length()).trimmed().toInt();
+		}
+	}
+
+	if (install_process.exitCode() != 0 || extracted == 0) {
+		QString reason;
+		if (install_process.exitCode() == 2) {
+			reason = tr("This package is encrypted and cannot be installed. "
+			            "Decrypt it externally first, then import the plaintext .pkg or extracted game folder.");
+		} else {
+			reason = tr("Extraction failed (exit code %1).").arg(install_process.exitCode());
+		}
+		QMessageBox::critical(m_main_dialog, tr("Install Package"), reason);
+		return;
+	}
+
+	// The emulator extracts into <cwd>/pkg_out/pfs_files. Give each install its own
+	// per-game folder so a later install never deletes an earlier game.
+	const auto pkg_out = QFileInfo(install_process.workingDirectory(),
+	                               QStringLiteral("pkg_out/pfs_files"));
+	if (!pkg_out.exists() || !pkg_out.isDir()) {
+		QMessageBox::critical(m_main_dialog, tr("Install Package"),
+		                      tr("Extraction did not produce a usable game folder."));
+		return;
+	}
+
+	QString folder_name = content_id;
+	if (folder_name.isEmpty()) {
+		folder_name = QFileInfo(pkg_path).baseName();
+	}
+	for (auto& ch: folder_name) {
+		if (!ch.isLetterOrNumber() && ch != QLatin1Char('-') && ch != QLatin1Char('_') &&
+		    ch != QLatin1Char('.')) {
+			ch = QLatin1Char('_');
+		}
+	}
+	const auto game_folder = QDir(extract_dir).filePath(folder_name);
+	// A reinstall of the same title replaces the previous copy.
+	std::error_code rm_ec;
+	if (QFileInfo::exists(game_folder)) {
+		std::filesystem::remove_all(std::filesystem::path(game_folder.toStdWString()), rm_ec);
+	}
+	std::error_code mv_ec;
+	std::filesystem::rename(std::filesystem::path(pkg_out.absoluteFilePath().toStdWString()),
+	                       std::filesystem::path(game_folder.toStdWString()), mv_ec);
+	if (mv_ec) {
+		QMessageBox::critical(m_main_dialog, tr("Install Package"),
+		                      tr("Cannot move the extracted game into place:\n%1")
+		                          .arg(QString::fromStdString(mv_ec.message())));
+		return;
+	}
+	std::filesystem::remove(std::filesystem::path(
+	                            QFileInfo(install_process.workingDirectory(), QStringLiteral("pkg_out"))
+	                                .absoluteFilePath()
+	                                .toStdWString()),
+	                        rm_ec);
+
+	// Add the game folder as a game directory if not already present.
+	const auto normalized = QDir::cleanPath(QDir::fromNativeSeparators(game_folder));
+	bool already = false;
+	for (const auto& dir: m_ui->widget->GetGameDirectories()) {
+		if (QDir::cleanPath(QDir::fromNativeSeparators(dir)) == normalized) {
+			already = true;
+			break;
+		}
+	}
+	if (!already) {
+		m_ui->widget->AddGameDirectory(game_folder);
+	}
+
+	QMessageBox::information(
+	    m_main_dialog, tr("Package Installed"),
+	    tr("Installed \"%1\" (%2 file(s)) to:\n%3\n\nThe game has been added to your library.")
+	        .arg(content_id.isEmpty() ? QFileInfo(pkg_path).baseName() : content_id)
+	        .arg(extracted)
+	        .arg(QDir::toNativeSeparators(game_folder)));
+
+	// Rescan so the newly installed game appears in the list.
+	m_ui->widget->ScanGameDirectory();
 }
 
 QString MainDialogPrivate::CreateLogFile(const Configuration& info) {

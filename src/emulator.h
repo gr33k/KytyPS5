@@ -15,6 +15,7 @@ struct RunOptions {
 	std::filesystem::path                elf;
 	std::filesystem::path                game_patch;
 	std::filesystem::path                addcont_dir;
+	std::filesystem::path                install_pkg;
 	std::vector<Common::AddContentEntry> addcont;
 };
 

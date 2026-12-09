@@ -43,6 +43,8 @@ public:
 
 	bool EnsureGameDirectory();
 	void ScanGameDirectory();
+	[[nodiscard]] QStringList GetGameDirectories() const { return m_game_dirs; }
+	void AddGameDirectory(const QString& directory);
 	void ViewTrophies();
 	void ViewTrophyOverview();
 	int GetColumnCount() const;

@@ -693,6 +693,20 @@ bool ConfigurationListWidget::EnsureGameDirectory() {
 	return HasValidGameDirectory();
 }
 
+void ConfigurationListWidget::AddGameDirectory(const QString& directory) {
+	if (directory.trimmed().isEmpty()) {
+		return;
+	}
+	const auto normalized = NormalizeGameDirectories({directory});
+	for (const auto& dir: normalized) {
+		if (!m_game_dirs.contains(dir)) {
+			m_game_dirs.append(dir);
+		}
+	}
+	m_game_dirs = NormalizeGameDirectories(m_game_dirs);
+	WriteSettings();
+}
+
 bool ConfigurationListWidget::HasValidGameDirectory() const {
 	for (const auto& dir: m_game_dirs) {
 		if (!dir.isEmpty() && QDir(dir).exists()) {

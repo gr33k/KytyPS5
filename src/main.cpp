@@ -5,6 +5,7 @@
 #include "common/threads.h"
 #include "emulator.h"
 #include "kytyGitVersion.h"
+#include "package/pkgParser.h"
 
 #include <algorithm>
 #include <charconv>
@@ -101,6 +102,7 @@ static void PrintUsage() {
 	::printf("  --playgo-hack                        Report 1000 PlayGo chunks without chunk metadata.\n");
 	::printf("  --skip-notice-screen                 Skip startup logos and notices in supported games.\n");
 	::printf("  --launch-activity <id>               Launch into this activity (1-32 printable ASCII chars).\n");
+	::printf("  --install-pkg <pkg>                  Parse/extract a PS4/PS5 .pkg, then exit.\n");
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	::printf("  --redzone                            Protect the guest SysV red zone.\n");
 #endif
@@ -329,6 +331,18 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 				return false;
 			}
 			options.addcont.push_back(std::move(*entry));
+		} else if (arg == "--install-pkg") {
+			if (!options.install_pkg.empty()) {
+				::printf("--install-pkg can only be specified once\n");
+				return false;
+			}
+			value = Common::FixFilenameSlash(value);
+			const auto path = Common::PathFromUtf8(value);
+			if (!Common::File::IsFileExisting(path)) {
+				::printf("--install-pkg must point to an existing .pkg file: %s\n", value.c_str());
+				return false;
+			}
+			options.install_pkg = path;
 		} else if (arg == "--screen-width") {
 			if (!ParseUint32(value, options.config.screen_width) ||
 			    options.config.screen_width == 0) {
@@ -470,7 +484,9 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 		options.config.vulkan_validation_enabled = true;
 	}
 
-	return show_help || (!options.app0_dir.empty() && !options.elf.empty());
+	return show_help ||
+	       !options.install_pkg.empty() ||
+	       (!options.app0_dir.empty() && !options.elf.empty());
 }
 
 static int Main(int argc, char* argv[]) {
@@ -491,6 +507,45 @@ static int Main(int argc, char* argv[]) {
 
 	if (show_help) {
 		PrintUsage();
+		return 0;
+	}
+
+	if (!options.install_pkg.empty()) {
+		const auto pr = Libs::Firmware::PkgParser::Parse(options.install_pkg.string());
+		if (!pr.ok) {
+			::printf("PKG_ERROR_REASON=%s\n", pr.error.c_str());
+			::printf("PKG parse failed: %s\n", pr.error.c_str());
+			return 1;
+		}
+		if (pr.is_encrypted) {
+			::printf("PKG_ERROR_ENCRYPTED\n");
+			::printf("PKG '%s' is encrypted. Encrypted packages are not supported.\n",
+			         pr.content_id.c_str());
+			::printf("(Decrypt it externally first, then import the plaintext .pkg or the "
+			         "extracted game folder.)\n");
+			return 2;
+		}
+		const auto out_dir = (std::filesystem::current_path() / "pkg_out").string();
+		{
+			std::error_code clean_ec;
+			std::filesystem::remove_all(out_dir, clean_ec);
+		}
+		const uint32_t n = Libs::Firmware::PkgParser::ExtractAll(pr, options.install_pkg.string(), out_dir);
+		if (n == 0) {
+			::printf("PKG_ERROR_EMPTY\n");
+			::printf("PKG '%s' produced no files (extraction failed).\n", pr.content_id.c_str());
+			return 3;
+		}
+		::printf("PKG_CONTENT_ID=%s\n", pr.content_id.c_str());
+		::printf("PKG_EXTRACTED=%u\n", n);
+		::printf("PKG '%s' parsed OK. Extracted %u file(s) to %s\n",
+		         pr.content_id.c_str(), n, out_dir.c_str());
+		if (!pr.files.empty()) {
+			::printf("File entries found: %zu\n", pr.files.size());
+			for (const auto& fe : pr.files) {
+				::printf("  - %s\n", fe.name.c_str());
+			}
+		}
 		return 0;
 	}
 
