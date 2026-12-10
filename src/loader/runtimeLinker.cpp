@@ -2056,7 +2056,9 @@ void RuntimeLinker::ParseProgramDynamicInfo(Program* program) {
 	GetDynValue(elf, &jmprel_type, DT_OS_PLTREL);
 	GetDynValue(elf, &jmprel_type, DT_PLTREL);
 
-	EXIT_NOT_IMPLEMENTED(jmprel_type != DT_RELA);
+	// A package image with no PLT relocation tags has no import trampolines to
+	// relocate; process the remaining tables instead of aborting.
+	EXIT_NOT_IMPLEMENTED(jmprel_type != DT_RELA && jmprel_type != 0);
 	if (jmprel_type == DT_RELA) {
 		EXIT_NOT_IMPLEMENTED(elf->HasDynValue(DT_OS_JMPREL) && elf->HasDynValue(DT_JMPREL));
 		EXIT_NOT_IMPLEMENTED(elf->HasDynValue(DT_OS_PLTRELSZ) && elf->HasDynValue(DT_PLTRELSZ));

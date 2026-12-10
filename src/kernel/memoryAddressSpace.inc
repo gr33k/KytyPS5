@@ -37,13 +37,14 @@ public:
 
 	explicit GuestBackingStore(uint64_t size): m_size(size) {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		// Reserve the whole guest memory range but commit lazily: a game only
+		// touches part of it, and committing all of it up front needs a huge
+		// paging file on machines with less RAM than the console.
 		m_handle = CreateFileMappingA(
-		    INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE | SEC_COMMIT,
+		    INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE | SEC_RESERVE,
 		    static_cast<DWORD>(m_size >> 32u), static_cast<DWORD>(m_size & 0xffffffffu), nullptr);
 		if (m_handle == nullptr) {
-			EXIT("could not reserve %" PRIu64 " MB for guest direct memory: 0x%08" PRIx32
-			     ". Windows commits\n"
-			     "this up front, so the paging file is usually what needs to be larger.\n",
+			EXIT("could not reserve %" PRIu64 " MB for guest direct memory: 0x%08" PRIx32 "\n",
 			     m_size / (1024U * 1024U), static_cast<uint32_t>(GetLastError()));
 		}
 		m_backing_base = static_cast<uint8_t*>(
@@ -182,6 +183,14 @@ public:
 #endif
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 		if (!ReplacePlaceholderView(vaddr, size, backing_offset, mode, failure_reason)) {
+			return false;
+		}
+		// The section is SEC_RESERVE: commit exactly the pages this view exposes.
+		// Committing through the full alias commits the shared section pages, and
+		// the guest view keeps its own protection.
+		if (VirtualAlloc(m_backing_base + backing_offset, size, MEM_COMMIT, PAGE_READWRITE) ==
+		    nullptr) {
+			SetFailure(failure_reason, FailureReason::ProtectFailed);
 			return false;
 		}
 #else
