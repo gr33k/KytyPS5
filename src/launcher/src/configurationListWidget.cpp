@@ -693,6 +693,11 @@ bool ConfigurationListWidget::EnsureGameDirectory() {
 	return HasValidGameDirectory();
 }
 
+void ConfigurationListWidget::FocusSearch() {
+	m_ui->search_line_edit->setFocus(Qt::ShortcutFocusReason);
+	m_ui->search_line_edit->selectAll();
+}
+
 void ConfigurationListWidget::AddGameDirectory(const QString& directory) {
 	if (directory.trimmed().isEmpty()) {
 		return;

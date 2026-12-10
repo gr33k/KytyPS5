@@ -43,6 +43,7 @@ public:
 
 	bool EnsureGameDirectory();
 	void ScanGameDirectory();
+	void FocusSearch();
 	[[nodiscard]] QStringList GetGameDirectories() const { return m_game_dirs; }
 	void AddGameDirectory(const QString& directory);
 	void ViewTrophies();

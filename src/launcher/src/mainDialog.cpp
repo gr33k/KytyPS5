@@ -56,6 +56,7 @@
 #include <QStyleHints>
 #include <QTextStream>
 #include <QToolBar>
+#include <QWidgetAction>
 #include <QUrl>
 #include <QVariant>
 #include <QtCore>
@@ -160,7 +161,6 @@ private:
 	QAction*  m_action_updates       = nullptr;
 	QAction*  m_action_check_startup = nullptr;
 	QMenu*    m_menu_columns         = nullptr;
-	QLineEdit* m_search_edit         = nullptr;
 	QLabel*   m_status_games         = nullptr;
 	QLabel*   m_status_emulator      = nullptr;
 };
@@ -349,12 +349,8 @@ void MainDialogPrivate::BuildChrome() {
 	auto* action_find = new QAction(tr("&Find Game"), window);
 	action_find->setShortcut(QKeySequence::Find);
 	action_find->setStatusTip(tr("Search the game list"));
-	connect(action_find, &QAction::triggered, this, [this]() {
-		if (m_search_edit != nullptr) {
-			m_search_edit->setFocus(Qt::ShortcutFocusReason);
-			m_search_edit->selectAll();
-		}
-	});
+	connect(action_find, &QAction::triggered, this,
+	        [this]() { m_ui->widget->FocusSearch(); });
 
 	m_action_check_startup =
 	    new QAction(tr("Check for updates on startup"), window);
@@ -457,19 +453,13 @@ void MainDialogPrivate::BuildChrome() {
 	m_toolbar->setObjectName(QStringLiteral("main_toolbar"));
 	m_toolbar->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
 	m_toolbar->addAction(m_action_run);
+	m_toolbar->addAction(m_action_install_pkg);
 	m_toolbar->addAction(action_rescan);
-	m_toolbar->addAction(action_add_folder);
 	m_toolbar->addSeparator();
 	m_toolbar->addAction(action_global);
-	m_toolbar->addAction(m_action_edit);
-	m_toolbar->addAction(m_action_delete);
-	m_toolbar->addSeparator();
-	m_toolbar->addAction(action_inputs);
-	m_toolbar->addSeparator();
-	m_toolbar->addAction(m_action_trophies);
-	m_toolbar->addAction(m_action_trophy_overview);
-	m_toolbar->addSeparator();
 
+	// Grid view controls live in the View menu; the launcher list already has
+	// its own grid toggle and search box, so the toolbar stays minimal.
 	auto* action_grid_view = new QAction(QIcon(QStringLiteral(":/icons/grid-view.svg")),
 	                                     tr("Grid View"), window);
 	action_grid_view->setStatusTip(tr("Toggle grid view"));
@@ -478,7 +468,7 @@ void MainDialogPrivate::BuildChrome() {
 	connect(action_grid_view, &QAction::toggled, m_ui->widget,
 	        &ConfigurationListWidget::SetGridView);
 	m_action_grid_view = action_grid_view;
-	m_toolbar->addAction(action_grid_view);
+	menu_view->addAction(action_grid_view);
 
 	auto* grid_size_slider = new QSlider(Qt::Horizontal, window);
 	grid_size_slider->setObjectName(QStringLiteral("grid_size_slider"));
@@ -489,28 +479,15 @@ void MainDialogPrivate::BuildChrome() {
 	grid_size_slider->setSingleStep(16);
 	grid_size_slider->setPageStep(32);
 	grid_size_slider->setValue(m_ui->widget->GridIconWidth());
-	grid_size_slider->setVisible(m_ui->widget->IsGridView());
-	grid_size_slider->setMaximumWidth(140);
-	connect(action_grid_view, &QAction::toggled, grid_size_slider, &QWidget::setVisible);
 	connect(grid_size_slider, &QSlider::valueChanged, m_ui->widget,
 	        &ConfigurationListWidget::SetGridSize);
 	connect(grid_size_slider, &QSlider::sliderReleased, m_ui->widget,
 	        &ConfigurationListWidget::WriteSettings);
-	m_toolbar->addWidget(grid_size_slider);
-
-	auto* toolbar_spacer = new QWidget(window);
-	toolbar_spacer->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
-	m_toolbar->addWidget(toolbar_spacer);
-
-	m_search_edit = new QLineEdit(window);
-	m_search_edit->setObjectName(QStringLiteral("search_line_edit"));
-	m_search_edit->setClearButtonEnabled(true);
-	m_search_edit->setMaximumWidth(300);
-	m_search_edit->setPlaceholderText(tr("Search name or serial"));
-	m_search_edit->setToolTip(tr("Search game name or serial"));
-	connect(m_search_edit, &QLineEdit::textChanged, m_ui->widget,
-	        &ConfigurationListWidget::filter_configurations);
-	m_toolbar->addWidget(m_search_edit);
+	auto* grid_slider_action = new QWidgetAction(window);
+	grid_slider_action->setDefaultWidget(grid_size_slider);
+	grid_slider_action->setVisible(m_ui->widget->IsGridView());
+	connect(action_grid_view, &QAction::toggled, grid_slider_action, &QAction::setVisible);
+	menu_view->addAction(grid_slider_action);
 
 	UpdateToolbarIcons();
 
@@ -1100,22 +1077,39 @@ void MainDialogPrivate::InstallPackage() {
 #endif
 
 	// Extraction of large packages takes minutes, so run asynchronously behind a
-	// busy dialog and show the parser's progress lines.
+	// progress dialog that shows the parser's progress and the destination folder.
 	QString install_output;
 	QProgressDialog progress(
-	    tr("Extracting package...\nThis can take a while for large packages."),
+	    tr("Extracting package into:\n%1\n\nThis can take a while for large packages.")
+	        .arg(QDir::toNativeSeparators(extract_dir)),
 	    tr("Cancel"), 0, 0, m_main_dialog);
 	progress.setWindowTitle(tr("Install Package"));
 	progress.setWindowModality(Qt::WindowModal);
 	progress.setMinimumDuration(0);
 	progress.setAutoClose(false);
+	progress.setAutoReset(false);
 
 	connect(&install_process, &QProcess::readyReadStandardOutput, &progress, [&]() {
 		const auto chunk = install_process.readAllStandardOutput();
 		install_output += QString::fromLocal8Bit(chunk.constData(), chunk.size());
 		const auto lines = install_output.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
-		if (!lines.isEmpty() && lines.last().startsWith(QStringLiteral("KYTY_PROGRESS="))) {
-			progress.setLabelText(tr("Extracting package...\n%1").arg(lines.last()));
+		if (lines.isEmpty() || !lines.last().startsWith(QStringLiteral("KYTY_PROGRESS="))) {
+			return;
+		}
+		const auto parts = lines.last().mid(14).split(QLatin1Char('/'));
+		bool       ok_done = false;
+		bool       ok_total = false;
+		const int  done  = parts.value(0).toInt(&ok_done);
+		const int  total = parts.value(1).toInt(&ok_total);
+		if (parts.size() == 2 && ok_done && ok_total && total > 0) {
+			progress.setMaximum(total);
+			progress.setValue(done);
+			progress.setLabelText(
+			    tr("Extracting package into:\n%1\n\n%2 of %3 files (%4%)")
+			        .arg(QDir::toNativeSeparators(extract_dir))
+			        .arg(done)
+			        .arg(total)
+			        .arg(done * 100 / total));
 		}
 	});
 	connect(&install_process,

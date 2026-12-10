@@ -710,8 +710,13 @@ bool ScanSafeName(const std::string& n) {
     return true;
 }
 
+struct ScanProgress {
+    uint32_t done  = 0;
+    uint32_t total = 0;
+};
+
 uint32_t ScanWalk(ScanImage& img, uint32_t dir_ino, const std::string& prefix,
-                  const std::string& out_dir, int depth) {
+                  const std::string& out_dir, int depth, ScanProgress* progress = nullptr) {
     if (depth > 16) return 0;
     ScanInodeInfo dino{};
     if (!ScanGetInode(img, dir_ino, dino)) return 0;
@@ -731,7 +736,7 @@ uint32_t ScanWalk(ScanImage& img, uint32_t dir_ino, const std::string& prefix,
             if ((cino.mode & 0xF000) == INODE_MODE_DIR) {
                 std::error_code ec2;
                 std::filesystem::create_directories(dst, ec2);
-                count += ScanWalk(img, e.second, rel, out_dir, depth + 1);
+                count += ScanWalk(img, e.second, rel, out_dir, depth + 1, progress);
             } else if ((cino.mode & 0xF000) == INODE_MODE_FILE) {
                 std::error_code ec2;
                 std::filesystem::create_directories(dst.parent_path(), ec2);
@@ -742,10 +747,53 @@ uint32_t ScanWalk(ScanImage& img, uint32_t dir_ino, const std::string& prefix,
                 } else {
                     LOGF("PKG:  failed to write %s", rel.c_str());
                 }
+                if (progress != nullptr) {
+                    ++progress->done;
+                    ::printf("KYTY_PROGRESS=%u/%u\n", progress->done, progress->total);
+                    ::fflush(stdout);
+                }
             }
         }
     }
     return count;
+}
+
+// Count the files a ScanWalk over this tree would write, for progress totals.
+uint32_t ScanCountFiles(ScanImage& img, uint32_t dir_ino, int depth) {
+    if (depth > 16) return 0;
+    ScanInodeInfo dino{};
+    if (!ScanGetInode(img, dir_ino, dino)) return 0;
+    auto chain = ScanChain(img, dino);
+    std::vector<uint8_t> blk(img.bsize);
+    uint32_t count = 0;
+    for (int64_t b : chain) {
+        if (!ScanRead(img, img.base + static_cast<uint64_t>(b) * img.bsize, img.bsize, blk.data())) break;
+        std::vector<std::pair<std::string, uint32_t>> entries;
+        if (!ScanReadDir(blk.data(), img.bsize, img.dir_inode_first, entries)) continue;
+        for (const auto& e : entries) {
+            if (!ScanSafeName(e.first)) continue;
+            ScanInodeInfo cino{};
+            if (!ScanGetInode(img, e.second, cino)) continue;
+            if ((cino.mode & 0xF000) == INODE_MODE_DIR) {
+                count += ScanCountFiles(img, e.second, depth + 1);
+            } else if ((cino.mode & 0xF000) == INODE_MODE_FILE) {
+                ++count;
+            }
+        }
+    }
+    return count;
+}
+
+// Extract a whole tree with KYTY_PROGRESS lines the launcher turns into a
+// determinate progress bar.
+uint32_t ScanExtractTree(ScanImage& img, uint32_t root_ino, const std::string& out_dir) {
+    ScanProgress progress;
+    progress.total = ScanCountFiles(img, root_ino, 0);
+    ::printf("KYTY_PROGRESS=0/%u\n", progress.total);
+    ::fflush(stdout);
+    std::error_code ec;
+    std::filesystem::create_directories(out_dir, ec);
+    return ScanWalk(img, root_ino, "", out_dir, 0, &progress);
 }
 
 // Walk an image whose superblock is at sb_abs inside [base, limit). Extracts
@@ -782,9 +830,7 @@ uint32_t ScanExtractImage(const std::string& pkg_path, uint64_t base, uint64_t l
     if (!ScanLocateRoot(img))  { LOGF("PKG: scan-image: root dir block not found"); return 0; }
     if (!ScanLocateTable(img)) { LOGF("PKG: scan-image: inode table not found"); return 0; }
 
-    std::error_code ec;
-    std::filesystem::create_directories(out_dir, ec);
-    return ScanWalk(img, img.root_ino, "", out_dir, 0);
+    return ScanExtractTree(img, img.root_ino, out_dir);
 }
 
 // Scan a region for the PFS superblock magic; returns UINT64_MAX when none.
@@ -1041,7 +1087,7 @@ uint32_t PkgParser::ExtractDataFirst(const std::string& pkg_path,
         const std::string out = (std::filesystem::path(output_dir) / "pfs_files").string();
         std::error_code ec2;
         std::filesystem::create_directories(out, ec2);
-        return ScanWalk(outer, outer.root_ino, "", out, 0);
+        return ScanExtractTree(outer, outer.root_ino, out);
     }
 
     ScanInodeInfo inner_file{};
