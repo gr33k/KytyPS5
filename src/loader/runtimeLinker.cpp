@@ -43,10 +43,12 @@
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <pthread.h>
+#include <sys/ucontext.h>
 #elif KYTY_PLATFORM == KYTY_PLATFORM_LINUX
 #include <asm/prctl.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
+#include <ucontext.h>
 #include <unistd.h>
 #endif
 #endif
@@ -624,6 +626,30 @@ static bool IsReadableRange(uint64_t addr, uint64_t size) {
 
 bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_info) {
 	const auto* info = &exception_info;
+
+	// Triage: a guest `int 0x41`/`int 0x45` is an abort trap, usually taken
+	// after a failed startup check. Skip it with a log instead of terminating,
+	// so the game's own error path runs and the next failure stays visible.
+	if (info->type == Common::HostException::ExceptionType::AccessViolation &&
+	    IsReadableRange(info->exception_address, 2)) {
+		const auto* trap = reinterpret_cast<const uint8_t*>(info->exception_address);
+		if (trap[0] == 0xcd && (trap[1] == 0x41 || trap[1] == 0x45)) {
+			std::printf("guest trap: int 0x%02x at 0x%016" PRIx64 " skipped (triage)\n", trap[1],
+			            info->exception_address);
+			std::fflush(stdout);
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+			auto* context = static_cast<CONTEXT*>(info->native_context);
+			context->Rip += 2;
+#elif defined(__APPLE__)
+			auto* context = static_cast<ucontext_t*>(info->native_context);
+			context->uc_mcontext->__ss.__rip += 2;
+#else
+			auto* context = static_cast<ucontext_t*>(info->native_context);
+			context->uc_mcontext.gregs[REG_RIP] += 2;
+#endif
+			return true;
+		}
+	}
 
 	if (info->type == Common::HostException::ExceptionType::IllegalInstruction &&
 	    Loader::X64InstructionEmulator::TryEmulate(info->native_context)) {
@@ -1247,6 +1273,24 @@ void RuntimeLinker::PatchGuestCode(uint64_t address, uint64_t size) {
 			LOGF("Patch UE4 fatal guard at addr: [%016" PRIx64 "]\n",
 			     reinterpret_cast<uint64_t>(ptr));
 			ptr[10] = 0xeb;
+		}
+	}
+
+	// Guest abort-trap bypass (triage): `test al,al; jne +2; int 0x41` traps
+	// when an early check fails (DRM/init). Force the jump so the failure is
+	// logged by the game's own path instead of aborting the process.
+	{
+		auto* start_ptr = reinterpret_cast<uint8_t*>(address);
+		auto* end_ptr   = start_ptr + size;
+		// 84 c0 | 75 02 | cd 41
+		static constexpr uint8_t trap_prefix[] = {0x84, 0xc0, 0x75, 0x02, 0xcd, 0x41};
+		for (auto* ptr = start_ptr; ptr + sizeof(trap_prefix) <= end_ptr; ptr++) {
+			if (std::memcmp(ptr, trap_prefix, sizeof(trap_prefix)) != 0) {
+				continue;
+			}
+			LOGF("Patch check-trap bypass at addr: [%016" PRIx64 "]\n",
+			     reinterpret_cast<uint64_t>(ptr));
+			ptr[2] = 0xeb;
 		}
 	}
 
