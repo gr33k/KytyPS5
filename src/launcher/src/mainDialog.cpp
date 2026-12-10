@@ -1085,6 +1085,7 @@ void MainDialogPrivate::InstallPackage() {
 	int     files_done  = 0;
 	int     files_total = 0;
 	QString stage       = QStringLiteral("scanning");
+	qint64  scan_bytes  = 0;
 	const auto format_bytes = [](qint64 bytes) {
 		if (bytes >= (qint64 {1} << 30)) {
 			return QStringLiteral("%1 GB").arg(bytes / double(qint64 {1} << 30), 0, 'f', 2);
@@ -1108,7 +1109,12 @@ void MainDialogPrivate::InstallPackage() {
 	const auto update_label = [&]() {
 		QString text;
 		if (stage == QLatin1String("scanning")) {
-			text = tr("Scanning package...\n\nThe package is read first; this is usually quick.");
+			text = tr("Scanning package...");
+			if (scan_bytes > 0) {
+				text += tr("\n\n%1 read so far.").arg(format_bytes(scan_bytes));
+			} else {
+				text += tr("\n\nReading the package to find its filesystem...");
+			}
 		} else {
 			text = tr("Extracting package into:\n%1").arg(QDir::toNativeSeparators(extract_dir));
 			if (bytes_total > 0) {
@@ -1134,6 +1140,8 @@ void MainDialogPrivate::InstallPackage() {
 		for (const auto& line: lines) {
 			if (line.startsWith(QStringLiteral("KYTY_STAGE="))) {
 				stage = line.mid(11).trimmed();
+			} else if (line.startsWith(QStringLiteral("KYTY_SCAN_BYTES="))) {
+				scan_bytes = line.mid(16).toLongLong();
 			} else if (line.startsWith(QStringLiteral("KYTY_PROGRESS="))) {
 				const auto parts = line.mid(14).split(QLatin1Char('/'));
 				if (parts.size() == 2) {

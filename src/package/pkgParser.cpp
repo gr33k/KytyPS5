@@ -147,9 +147,31 @@ bool PkgParser::IsEncrypted(const std::string& pkg_path,
             }
         }
         abs += got;
+        // Keep the user informed: this scan can cover a whole 200 GB package.
+        if ((abs & ((1ull << 30) - 1)) < got) {
+            ::printf("KYTY_SCAN_BYTES=%llu\n", static_cast<unsigned long long>(abs));
+            ::fflush(stdout);
+        }
     }
 
     return true; // no PFS/compressed magic found
+}
+
+// Direct superblock probe at a known candidate offset (much cheaper than a
+// whole-package scan when the PFS image sits at its canonical place).
+bool TryPfsAt(const std::string& pkg_path, uint64_t offset, uint64_t file_size, uint64_t* out_sb) {
+    if (offset == 0 || offset > file_size || file_size - offset < 0x20) return false;
+    std::ifstream f(pkg_path, std::ios::binary);
+    if (!f) return false;
+    uint8_t hdr[0x20] {};
+    f.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+    f.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+    if (static_cast<size_t>(f.gcount()) < sizeof(hdr)) return false;
+    uint64_t format = 0;
+    std::memcpy(&format, hdr + 8, 8);
+    if (format != PFS_FORMAT_MAGIC) return false;
+    *out_sb = offset;
+    return true;
 }
 
 // ---- Header validation ----
@@ -393,8 +415,29 @@ PkgParseResult PkgParser::Parse(const std::string& pkg_path) {
         result.is_encrypted = false;
         LOGF("PKG: body is empty (body_size=0) - nothing to extract");
     } else {
-        result.is_encrypted = IsEncrypted(pkg_path, result.body_offset,
-                                           result.body_size, &result.pfs_image_offset);
+        // The PFS image usually sits right after the body, or at its start.
+        // Probe those directly before scanning a possibly 200 GB package.
+        const uint64_t candidate_offsets[] = {
+            static_cast<uint64_t>(result.body_offset) + result.body_size,
+            result.body_offset,
+        };
+        uint64_t sb = 0;
+        for (const auto candidate: candidate_offsets) {
+            if (TryPfsAt(pkg_path, candidate, file_size, &sb)) {
+                result.pfs_image_offset = sb;
+                break;
+            }
+        }
+        if (sb != 0) {
+            result.is_encrypted = false;
+            LOGF("PKG: PFS superblock at candidate offset 0x%llX - no scan needed",
+                 static_cast<unsigned long long>(sb));
+        } else {
+            ::printf("KYTY_SCAN_BYTES=0\n");
+            ::fflush(stdout);
+            result.is_encrypted = IsEncrypted(pkg_path, result.body_offset,
+                                               result.body_size, &result.pfs_image_offset);
+        }
 
         if (!result.is_encrypted) {
             LOGF("PKG: body is decrypted (PFS magic at 0x%llX) - can extract without keys",
@@ -456,6 +499,7 @@ struct ScanImage {
     uint32_t root_ino  = 0;
     std::map<uint32_t, uint64_t> inode_abs; // inode number -> absolute file offset
     std::map<uint32_t, ScanInodeInfo> inode_cache; // parsed inodes, shared by passes
+    std::map<uint64_t, std::vector<uint8_t>> inode_chunks; // 4 MiB windows of the table
 };
 
 bool ScanRead(ScanImage& img, uint64_t abs_off, uint64_t n, uint8_t* out) {
@@ -703,8 +747,12 @@ bool ScanLocateTableKnown(ScanImage& img, uint32_t root_inode, uint64_t inode_bl
 }
 
 // Step A: find the root directory block by scanning for "." / "..".
-bool ScanLocateRoot(ScanImage& img) {
-    const uint64_t max_blocks = std::min<uint64_t>(img.nblocks, (img.limit - img.base) / img.bsize);
+// max_scan_blocks bounds the first pass: PFS directory blocks live near the
+// start of the image, so scanning a large segment block by block is only a
+// last resort.
+bool ScanLocateRoot(ScanImage& img, uint64_t max_scan_blocks = UINT64_MAX) {
+    const uint64_t max_blocks = std::min<uint64_t>(
+        {img.nblocks, (img.limit - img.base) / img.bsize, max_scan_blocks});
     std::vector<uint8_t> blk(img.bsize);
     for (uint64_t b = 0; b < max_blocks; ++b) {
         const uint64_t off = img.base + b * img.bsize;
@@ -729,11 +777,11 @@ bool ScanLocateRoot(ScanImage& img) {
 }
 
 // Step B: locate the inode table near the superblock (cross-checked vs root dir block).
-bool ScanLocateTable(ScanImage& img) {
+bool ScanLocateTable(ScanImage& img, uint64_t max_scan_blocks = UINT64_MAX) {
     const uint64_t dir_blk = img.inode_abs.count(0) ? img.inode_abs[0] : UINT64_MAX;
     const uint64_t sb_blk = (img.sb_abs - img.base) / img.bsize;
     const uint64_t lo = 0;
-    const uint64_t hi = img.nblocks - 1;
+    const uint64_t hi = std::min<uint64_t>(img.nblocks - 1, max_scan_blocks);
     (void)sb_blk; // whole-segment scan: NAPS places the table far from the superblock
     const size_t read_len = 32 * 0x310; // enough for 32 S64 or ~118 D32 candidates
     std::vector<uint8_t> buf(read_len);
@@ -773,6 +821,42 @@ bool ScanLocateTable(ScanImage& img) {
     return false;
 }
 
+// Read one inode record through 4 MiB windows of the inode table. Per-record
+// reads are ~0.5 ms on an HDD each; windowed reads make a full walk sequential.
+bool ScanReadInodeRecord(ScanImage& img, uint32_t num, std::vector<uint8_t>& rec) {
+    constexpr uint64_t kChunkBytes = 4u << 20;
+    const uint64_t entries_per_chunk =
+        std::max<uint64_t>(1, kChunkBytes / static_cast<uint64_t>(img.stride));
+    const uint64_t chunk_index = (num - 1) / entries_per_chunk;
+    const uint64_t chunk_off   = img.table_start + chunk_index * entries_per_chunk * img.stride;
+
+    auto it = img.inode_chunks.find(chunk_index);
+    if (it == img.inode_chunks.end()) {
+        if (img.inode_chunks.size() >= 4) {
+            img.inode_chunks.erase(img.inode_chunks.begin());
+        }
+        const uint64_t want = std::min<uint64_t>(entries_per_chunk * img.stride,
+                                                img.limit > chunk_off ? img.limit - chunk_off : 0);
+        if (want < img.stride) {
+            return false;
+        }
+        std::vector<uint8_t> chunk(static_cast<size_t>(want));
+        if (!ScanRead(img, chunk_off, want, chunk.data())) {
+            return false;
+        }
+        it = img.inode_chunks.emplace(chunk_index, std::move(chunk)).first;
+    }
+
+    const uint64_t in_chunk = (num - 1) % entries_per_chunk;
+    const size_t   offset   = static_cast<size_t>(in_chunk) * img.stride;
+    if (offset + img.stride > it->second.size()) {
+        return false;
+    }
+    rec.assign(it->second.begin() + static_cast<std::ptrdiff_t>(offset),
+               it->second.begin() + static_cast<std::ptrdiff_t>(offset + img.stride));
+    return true;
+}
+
 bool ScanGetInode(ScanImage& img, uint32_t num, ScanInodeInfo& out) {
     auto cached = img.inode_cache.find(num);
     if (cached != img.inode_cache.end()) {
@@ -791,14 +875,13 @@ bool ScanGetInode(ScanImage& img, uint32_t num, ScanInodeInfo& out) {
     }
     // Dense-table fallback: record N-1 of the table is inode N when the table is
     // packed consecutively. Validate the record's own number before trusting it.
-    if (img.stride != 0 && img.table_start != 0) {
-        const uint64_t off = img.table_start + static_cast<uint64_t>(num - 1) * img.stride;
-        std::vector<uint8_t> rec(img.stride);
-        if (ScanRead(img, off, img.stride, rec.data())) {
+    if (img.stride != 0 && img.table_start != 0 && num >= 1) {
+        std::vector<uint8_t> rec;
+        if (ScanReadInodeRecord(img, num, rec)) {
             auto ino = ScanParseRec(rec.data(), img.stride);
             if (ino.number == num && ScanInodeSane(img, ino)) {
                 if (img.inode_abs.size() < kInodeCacheLimit) {
-                    img.inode_abs[num] = off;
+                    img.inode_abs[num] = img.table_start + static_cast<uint64_t>(num - 1) * img.stride;
                 }
                 if (img.inode_cache.size() < kInodeCacheLimit) {
                     img.inode_cache[num] = ino;
@@ -1041,37 +1124,53 @@ uint32_t ScanExtractImage(const std::string& pkg_path, uint64_t base, uint64_t l
          img.version, img.mode, img.bsize, static_cast<unsigned long long>(img.nblocks));
 
     if (!ScanLocateTableKnown(img, static_cast<uint32_t>(ReadLe64(sb + 0x48)), ReadLe64(sb + 0x40))) {
-        if (!ScanLocateRoot(img))  { LOGF("PKG: scan-image: root dir block not found"); return 0; }
-        if (!ScanLocateTable(img)) { LOGF("PKG: scan-image: inode table not found"); return 0; }
+        if (!ScanLocateRoot(img, 4096) && !ScanLocateRoot(img))  { LOGF("PKG: scan-image: root dir block not found"); return 0; }
+        if (!ScanLocateTable(img, 4096) && !ScanLocateTable(img)) { LOGF("PKG: scan-image: inode table not found"); return 0; }
     }
 
     return ScanExtractTree(img, img.root_ino, out_dir);
 }
 
 // Scan a region for the PFS superblock magic; returns UINT64_MAX when none.
+// Probes the tail and the head first: in data-first images the metadata sits
+// near the end, and reading a 200 GB segment from the front is pointless then.
 uint64_t ScanFindSuperblock(ScanImage& img_unused, const std::string& path,
                             uint64_t abs_base, uint64_t abs_limit) {
+    (void)img_unused;
+    if (abs_limit <= abs_base) return UINT64_MAX;
     std::ifstream sf(path, std::ios::binary);
     if (!sf) return UINT64_MAX;
     const size_t chunk = 8 << 20;
     std::vector<uint8_t> buf(chunk + 16);
-    uint64_t pos = abs_base;
-    while (pos < abs_limit) {
-        const size_t want = static_cast<size_t>(std::min<uint64_t>(abs_limit - pos, chunk));
-        sf.clear();
-        sf.seekg(static_cast<std::streamoff>(pos), std::ios::beg);
-        sf.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(want));
-        const size_t got = static_cast<size_t>(sf.gcount());
-        if (got < 16) break;
-        for (size_t i = 0; i + 16 <= got; ++i) {
-            if (buf[i + 8] == 0x0B && buf[i + 9] == 0x2A && buf[i + 10] == 0x33 && buf[i + 11] == 0x01) {
-                const uint64_t v = ReadLe64(buf.data() + i);
-                if (v == 1 || v == 2 || v == 3) return pos + i;
+    const auto scan_range = [&](uint64_t from, uint64_t to) -> uint64_t {
+        uint64_t pos = from;
+        while (pos < to) {
+            const size_t want = static_cast<size_t>(std::min<uint64_t>(to - pos, chunk));
+            sf.clear();
+            sf.seekg(static_cast<std::streamoff>(pos), std::ios::beg);
+            sf.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(want));
+            const size_t got = static_cast<size_t>(sf.gcount());
+            if (got < 16) return UINT64_MAX;
+            for (size_t i = 0; i + 16 <= got; ++i) {
+                if (buf[i + 8] == 0x0B && buf[i + 9] == 0x2A && buf[i + 10] == 0x33 &&
+                    buf[i + 11] == 0x01) {
+                    const uint64_t v = ReadLe64(buf.data() + i);
+                    if (v == 1 || v == 2 || v == 3) return pos + i;
+                }
             }
+            pos += got - 15;
         }
-        pos += got - 15;
-    }
-    return UINT64_MAX;
+        return UINT64_MAX;
+    };
+
+    const uint64_t tail_window = std::min<uint64_t>(abs_limit - abs_base, 512ull << 20);
+    if (auto hit = scan_range(abs_limit - tail_window, abs_limit); hit != UINT64_MAX) return hit;
+    const uint64_t head_window = std::min<uint64_t>(abs_limit - abs_base, 64ull << 20);
+    if (auto hit = scan_range(abs_base, abs_base + head_window); hit != UINT64_MAX) return hit;
+
+    ::printf("KYTY_SCAN_BYTES=0\n");
+    ::fflush(stdout);
+    return scan_range(abs_base, abs_limit);
 }
 
 } // namespace
@@ -1278,8 +1377,8 @@ uint32_t PkgParser::ExtractDataFirst(const std::string& pkg_path,
     }
 
     if (!ScanLocateTableKnown(outer, outer_root_inode, outer_inode_blocks)) {
-        if (!ScanLocateRoot(outer)) { LOGF("PKG: outer root dir not found - carving content"); return ScanCarveGame(pkg_path, pfs_segment_offset, carve_end, output_dir); }
-        if (!ScanLocateTable(outer)) { LOGF("PKG: outer inode table not found - carving content"); return ScanCarveGame(pkg_path, pfs_segment_offset, carve_end, output_dir); }
+        if (!ScanLocateRoot(outer, 4096) && !ScanLocateRoot(outer)) { LOGF("PKG: outer root dir not found - carving content"); return ScanCarveGame(pkg_path, pfs_segment_offset, carve_end, output_dir); }
+        if (!ScanLocateTable(outer, 4096) && !ScanLocateTable(outer)) { LOGF("PKG: outer inode table not found - carving content"); return ScanCarveGame(pkg_path, pfs_segment_offset, carve_end, output_dir); }
     }
 
     // Read the outer root directory and find pfs_image.dat.
