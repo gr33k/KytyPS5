@@ -185,14 +185,6 @@ public:
 		if (!ReplacePlaceholderView(vaddr, size, backing_offset, mode, failure_reason)) {
 			return false;
 		}
-		// The section is SEC_RESERVE: commit exactly the pages this view exposes.
-		// Committing through the full alias commits the shared section pages, and
-		// the guest view keeps its own protection.
-		if (VirtualAlloc(m_backing_base + backing_offset, size, MEM_COMMIT, PAGE_READWRITE) ==
-		    nullptr) {
-			SetFailure(failure_reason, FailureReason::ProtectFailed);
-			return false;
-		}
 #else
 		if (!MapView(vaddr, size, backing_offset, mode, failure_reason)) {
 			return false;
@@ -396,6 +388,16 @@ private:
 				UnmapViewOfFile2(GetCurrentProcess(), ptr, MEM_PRESERVE_PLACEHOLDER);
 			}
 			SetFailure(failure_reason, FailureReason::PlaceholderMapFailed);
+			return false;
+		}
+
+		// The section is SEC_RESERVE: commit exactly the pages this view exposes
+		// before applying a stricter protection. Committing through the full alias
+		// commits the shared section pages; the view keeps its own protection.
+		if (VirtualAlloc(m_backing_base + backing_offset, size, MEM_COMMIT, PAGE_READWRITE) ==
+		    nullptr) {
+			UnmapViewOfFile2(GetCurrentProcess(), ptr, MEM_PRESERVE_PLACEHOLDER);
+			SetFailure(failure_reason, FailureReason::ProtectFailed);
 			return false;
 		}
 
