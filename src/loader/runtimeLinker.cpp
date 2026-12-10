@@ -721,6 +721,37 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 			}
 			std::printf("\n");
 		}
+		// A guest int 0x41/0x45 is a deliberate trap, usually taken after a failed
+		// check: name it and dump the code of the call that set the failure flag.
+		if (IsReadableRange(info->exception_address, 2)) {
+			const auto* trap = reinterpret_cast<const uint8_t*>(info->exception_address);
+			if (trap[0] == 0xcd && (trap[1] == 0x41 || trap[1] == 0x45)) {
+				std::printf("guest trap: int 0x%02x (deliberate abort path)\n", trap[1]);
+				for (int back = 5; back <= 16; ++back) {
+					const uint64_t at = info->exception_address - back;
+					if (!IsReadableRange(at, 5)) {
+						break;
+					}
+					const auto* p = reinterpret_cast<const uint8_t*>(at);
+					if (p[0] != 0xe8) {
+						continue;
+					}
+					int32_t rel = 0;
+					std::memcpy(&rel, p + 1, sizeof(rel));
+					const uint64_t target = at + 5 + static_cast<int64_t>(rel);
+					std::printf("failed check call at 0x%016" PRIx64 " -> 0x%016" PRIx64 ":",
+					            at, target);
+					if (IsReadableRange(target, 192)) {
+						const auto* target_code = reinterpret_cast<const uint8_t*>(target);
+						for (int b = 0; b < 192; b++) {
+							std::printf("%s%02x", (b % 16 == 0) ? "\n " : " ", target_code[b]);
+						}
+					}
+					std::printf("\n");
+					break;
+				}
+			}
+		}
 		if (IsReadableRange(info->rsp, 32 * sizeof(uint64_t))) {
 			const auto* stack = reinterpret_cast<const uint64_t*>(info->rsp);
 			std::printf("stack:");
