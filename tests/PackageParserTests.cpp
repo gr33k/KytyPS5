@@ -10,6 +10,9 @@
 
 #include <gtest/gtest.h>
 
+#include <zlib.h>
+
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <filesystem>
@@ -61,6 +64,73 @@ std::vector<uint8_t> MakeEboot() {
     return elf;
 }
 
+std::vector<uint8_t> MakePattern(size_t n) {
+    std::vector<uint8_t> data(n);
+    for (size_t i = 0; i < n; ++i) {
+        data[i] = static_cast<uint8_t>(i % 251);
+    }
+    return data;
+}
+
+// zlib-wrapped deflate stream made of stored blocks. Enough to exercise the
+// inflate path without shipping the compression half of zlib.
+std::vector<uint8_t> DeflateStored(const std::vector<uint8_t>& data) {
+    std::vector<uint8_t> out {0x78, 0x01}; // zlib header
+    size_t pos = 0;
+    do {
+        const size_t chunk = std::min<size_t>(65535, data.size() - pos);
+        const bool   final_block = pos + chunk >= data.size();
+        out.push_back(final_block ? 1 : 0); // BFINAL + BTYPE=00 (stored)
+        out.push_back(static_cast<uint8_t>(chunk & 0xff));
+        out.push_back(static_cast<uint8_t>(chunk >> 8));
+        out.push_back(static_cast<uint8_t>(~chunk & 0xff));
+        out.push_back(static_cast<uint8_t>((~chunk >> 8) & 0xff));
+        out.insert(out.end(), data.begin() + static_cast<std::ptrdiff_t>(pos),
+                   data.begin() + static_cast<std::ptrdiff_t>(pos + chunk));
+        pos += chunk;
+    } while (pos < data.size());
+    uLong adler = adler32(adler32(0L, Z_NULL, 0), data.data(), static_cast<uInt>(data.size()));
+    out.push_back(static_cast<uint8_t>(adler >> 24));
+    out.push_back(static_cast<uint8_t>(adler >> 16));
+    out.push_back(static_cast<uint8_t>(adler >> 8));
+    out.push_back(static_cast<uint8_t>(adler));
+    return out;
+}
+
+// Build a PFSC stream (header + offset table + compressed 64 KiB blocks)
+// for `original`.
+std::vector<uint8_t> MakePfscStream(const std::vector<uint8_t>& original) {
+    constexpr size_t kLogical = 0x10000;
+    std::vector<std::vector<uint8_t>> blocks;
+    for (size_t off = 0; off < original.size(); off += kLogical) {
+        const size_t n = std::min<size_t>(kLogical, original.size() - off);
+        blocks.push_back(DeflateStored(
+            std::vector<uint8_t>(original.begin() + static_cast<std::ptrdiff_t>(off),
+                                 original.begin() + static_cast<std::ptrdiff_t>(off + n))));
+    }
+    const uint32_t block_count = static_cast<uint32_t>(blocks.size());
+    std::vector<uint64_t> offsets(block_count + 1, 0);
+    offsets[0] = 0x10000;
+    for (uint32_t i = 0; i < block_count; ++i) {
+        offsets[i + 1] = offsets[i] + blocks[i].size();
+    }
+    std::vector<uint8_t> stream(static_cast<size_t>(offsets.back()), 0);
+    stream[0] = 'P';
+    stream[1] = 'F';
+    stream[2] = 'S';
+    stream[3] = 'C';
+    std::memcpy(stream.data() + 0x0C, &block_count, 4);
+    const uint64_t logical = original.size();
+    std::memcpy(stream.data() + 0x10, &logical, 8);
+    for (uint32_t i = 0; i <= block_count; ++i) {
+        std::memcpy(stream.data() + 0x400 + i * 8, &offsets[i], 8);
+    }
+    for (uint32_t i = 0; i < block_count; ++i) {
+        std::memcpy(stream.data() + offsets[i], blocks[i].data(), blocks[i].size());
+    }
+    return stream;
+}
+
 std::vector<uint8_t> MakePfsImage(const std::vector<uint8_t>& eboot) {
     std::vector<uint8_t> image(kNumBlocks * kBlockSize, 0);
 
@@ -83,11 +153,23 @@ std::vector<uint8_t> MakePfsImage(const std::vector<uint8_t>& eboot) {
     WriteInodeAt(image, table + 2 * stride, 3, Libs::Firmware::INODE_MODE_FILE,
                  static_cast<uint32_t>(eboot.size()), 6); // eboot.bin
 
-    // Root directory data (block 5): ".", "..", then eboot.bin.
+    // data.bin: a PFSC-compressed file spanning blocks 7-10.
+    const auto pfsc = MakePfscStream(MakePattern(0x20000));
+    EXPECT_LE(pfsc.size(), 4 * kBlockSize);
+    std::memcpy(image.data() + 7 * kBlockSize, pfsc.data(), pfsc.size());
+    WriteInodeAt(image, table + 3 * stride, 4, Libs::Firmware::INODE_MODE_FILE, 0x20000, 7);
+    WriteLe<uint32_t>(image, table + 3 * stride + 0x10,
+                      Libs::Firmware::INODE_FLAG_COMPRESSED);
+    WriteLe<int32_t>(image, table + 3 * stride + 0x24, 8);  // db[1]
+    WriteLe<int32_t>(image, table + 3 * stride + 0x28, 9);  // db[2]
+    WriteLe<int32_t>(image, table + 3 * stride + 0x2C, 10); // db[3]
+
+    // Root directory data (block 5): ".", "..", eboot.bin, data.bin.
     uint64_t pos = 5 * kBlockSize;
     WriteDirent(image, pos, Libs::Firmware::DIRENT_TYPE_DOT, 2, ".");
     WriteDirent(image, pos, Libs::Firmware::DIRENT_TYPE_DOTDOT, 2, "..");
     WriteDirent(image, pos, Libs::Firmware::DIRENT_TYPE_FILE, 3, "eboot.bin");
+    WriteDirent(image, pos, Libs::Firmware::DIRENT_TYPE_FILE, 4, "data.bin");
 
     // File data (block 6).
     std::memcpy(image.data() + 6 * kBlockSize, eboot.data(), eboot.size());
@@ -172,6 +254,11 @@ TEST_F(PackageParserTests, ExtractsLaunchableGameFolder) {
     const auto eboot_out = m_dir / "out" / "pfs_files" / "eboot.bin";
     ASSERT_TRUE(std::filesystem::exists(eboot_out));
     EXPECT_EQ(ReadFile(eboot_out), m_eboot);
+
+    // PFSC-compressed files are stream-decoded back to their logical bytes.
+    const auto data_out = m_dir / "out" / "pfs_files" / "data.bin";
+    ASSERT_TRUE(std::filesystem::exists(data_out));
+    EXPECT_EQ(ReadFile(data_out), MakePattern(0x20000));
 }
 
 TEST_F(PackageParserTests, RejectsEncryptedBody) {

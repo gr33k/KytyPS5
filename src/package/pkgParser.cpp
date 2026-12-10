@@ -10,6 +10,10 @@
 #include <iomanip>
 #include <map>
 
+#if defined(KYTY_HAS_ZLIB)
+#include <zlib.h>
+#endif
+
 namespace {
 
 uint64_t ReadLe64(const uint8_t* bytes) {
@@ -462,6 +466,51 @@ bool ScanRead(ScanImage& img, uint64_t abs_off, uint64_t n, uint8_t* out) {
     return static_cast<uint64_t>(img.f.gcount()) == n;
 }
 
+// Read [offset, offset + len) from the logical concatenation of a block chain.
+bool ChainRead(ScanImage& img, const std::vector<int64_t>& chain, uint64_t offset, uint64_t len,
+               uint8_t* out) {
+    if (img.bsize == 0) return false;
+    while (len > 0) {
+        const uint64_t block_index = offset / img.bsize;
+        const uint64_t in_block    = offset % img.bsize;
+        if (block_index >= chain.size()) return false;
+        const uint64_t take = std::min<uint64_t>(len, img.bsize - in_block);
+        const uint64_t abs  = img.base + static_cast<uint64_t>(chain[block_index]) * img.bsize + in_block;
+        if (!ScanRead(img, abs, take, out)) return false;
+        out += take;
+        offset += take;
+        len -= take;
+    }
+    return true;
+}
+
+#if defined(KYTY_HAS_ZLIB)
+// Inflate one PFSC block, trying the zlib wrapper then raw deflate.
+bool InflateBlock(const uint8_t* src, size_t src_len, uint8_t* dst, size_t dst_len) {
+    for (const int wbits: {15, -15}) {
+        z_stream zs {};
+        zs.next_in   = const_cast<Bytef*>(src);
+        zs.avail_in  = static_cast<uInt>(src_len);
+        zs.next_out  = dst;
+        zs.avail_out = static_cast<uInt>(dst_len);
+        if (inflateInit2(&zs, wbits) != Z_OK) {
+            return false;
+        }
+        const int  rc = inflate(&zs, Z_FINISH);
+        const uInt left = zs.avail_out;
+        inflateEnd(&zs);
+        if (rc == Z_STREAM_END && left == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+#endif
+
+// Bound on inode bookkeeping so a package with millions of files cannot
+// exhaust memory; lookups still work once the cache stops growing.
+constexpr size_t kInodeCacheLimit = 1u << 20;
+
 ScanInodeInfo ScanParseRec(const uint8_t* rec, int stride) {
     ScanInodeInfo ino{};
     std::memcpy(&ino.number, rec + 0x00, 4);
@@ -735,7 +784,9 @@ bool ScanGetInode(ScanImage& img, uint32_t num, ScanInodeInfo& out) {
         std::vector<uint8_t> rec(img.stride);
         if (!ScanRead(img, it->second, img.stride, rec.data())) return false;
         out = ScanParseRec(rec.data(), img.stride);
-        img.inode_cache[num] = out;
+        if (img.inode_cache.size() < kInodeCacheLimit) {
+            img.inode_cache[num] = out;
+        }
         return true;
     }
     // Dense-table fallback: record N-1 of the table is inode N when the table is
@@ -746,8 +797,12 @@ bool ScanGetInode(ScanImage& img, uint32_t num, ScanInodeInfo& out) {
         if (ScanRead(img, off, img.stride, rec.data())) {
             auto ino = ScanParseRec(rec.data(), img.stride);
             if (ino.number == num && ScanInodeSane(img, ino)) {
-                img.inode_abs[num] = off;
-                img.inode_cache[num] = ino;
+                if (img.inode_abs.size() < kInodeCacheLimit) {
+                    img.inode_abs[num] = off;
+                }
+                if (img.inode_cache.size() < kInodeCacheLimit) {
+                    img.inode_cache[num] = ino;
+                }
                 out = ino;
                 return true;
             }
@@ -758,23 +813,60 @@ bool ScanGetInode(ScanImage& img, uint32_t num, ScanInodeInfo& out) {
 
 uint64_t ScanWriteFile(ScanImage& img, const ScanInodeInfo& ino, const std::string& out_path) {
     // PFSC-compressed inode: its data blocks form one compressed stream.
+    // Decode block by block straight to disk; holding the whole stream (up to
+    // tens of GB on a real game) in memory would not fit a 16 GB machine.
     if ((ino.flags & INODE_FLAG_COMPRESSED) != 0) {
         auto chain = ScanChain(img, ino);
-        std::vector<uint8_t> stream;
-        std::vector<uint8_t> buf(img.bsize);
-        for (int64_t b : chain) {
-            const uint64_t off = img.base + static_cast<uint64_t>(b) * img.bsize;
-            if (!ScanRead(img, off, img.bsize, buf.data())) break;
-            stream.insert(stream.end(), buf.begin(), buf.end());
-        }
-        auto decoded = PfsParser::DecompressPfscStream(stream);
-        if (decoded.empty()) return 0;
-        if (decoded.size() > ino.size) decoded.resize(static_cast<size_t>(ino.size));
+        uint8_t hdr[PFSC_HEADER_SIZE] = {};
+        if (chain.empty() || !ChainRead(img, chain, 0, sizeof(hdr), hdr)) return 0;
+        if (hdr[0] != 'P' || hdr[1] != 'F' || hdr[2] != 'S' || hdr[3] != 'C') return 0;
+        uint32_t block_count = 0;
+        uint64_t logical     = 0;
+        std::memcpy(&block_count, hdr + 0x0C, 4);
+        std::memcpy(&logical, hdr + 0x10, 8);
+        const uint64_t max_blocks =
+            (logical + PFSC_LOGICAL_BLOCK_SIZE - 1) / PFSC_LOGICAL_BLOCK_SIZE;
+        if (block_count == 0 || block_count != max_blocks || block_count > (1u << 26)) return 0;
+        const size_t table_len = (static_cast<size_t>(block_count) + 1) * PFSC_OFFSET_ENTRY_SIZE;
+        if (table_len > (128u << 20)) return 0;
+        std::vector<uint8_t> table(table_len);
+        if (!ChainRead(img, chain, PFSC_BLOCK_OFFSETS_OFFSET, table_len, table.data())) return 0;
+
         std::ofstream out(out_path, std::ios::binary | std::ios::trunc);
         if (!out) return 0;
-        out.write(reinterpret_cast<const char*>(decoded.data()),
-                  static_cast<std::streamsize>(decoded.size()));
-        return decoded.size();
+        std::vector<uint8_t> comp;
+        std::vector<uint8_t> raw(PFSC_LOGICAL_BLOCK_SIZE);
+        uint64_t written = 0;
+        for (uint32_t i = 0; i < block_count; ++i) {
+            uint64_t cur = 0, next = 0;
+            std::memcpy(&cur, table.data() + static_cast<size_t>(i) * 8, 8);
+            std::memcpy(&next, table.data() + (static_cast<size_t>(i) + 1) * 8, 8);
+            if (next < cur || next > ino.size * 2 + table_len + (1ull << 40)) break;
+            const size_t comp_len = static_cast<size_t>(next - cur);
+            const uint64_t base   = static_cast<uint64_t>(i) * PFSC_LOGICAL_BLOCK_SIZE;
+            const size_t raw_len  = (base + PFSC_LOGICAL_BLOCK_SIZE <= logical)
+                                        ? PFSC_LOGICAL_BLOCK_SIZE
+                                        : static_cast<size_t>(logical - base);
+            if (comp_len == 0 || raw_len == 0) break;
+            comp.resize(comp_len);
+            if (!ChainRead(img, chain, cur, comp_len, comp.data())) break;
+            if (comp_len == raw_len) {
+                // Stored uncompressed.
+                out.write(reinterpret_cast<const char*>(comp.data()),
+                          static_cast<std::streamsize>(comp_len));
+            } else {
+#if defined(KYTY_HAS_ZLIB)
+                if (!InflateBlock(comp.data(), comp_len, raw.data(), raw_len)) break;
+                out.write(reinterpret_cast<const char*>(raw.data()),
+                          static_cast<std::streamsize>(raw_len));
+#else
+                break;
+#endif
+            }
+            written += raw_len;
+        }
+        out.close();
+        return written;
     }
 
     std::ofstream out(out_path, std::ios::binary | std::ios::trunc);

@@ -738,7 +738,7 @@ target_link_libraries(kernel_file_system_tests ZArchive::zarchive)
 
 add_executable(package_parser_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/PackageParserTests.cpp")
-target_link_libraries(package_parser_tests pkg_parser kyty_test_gtest)
+target_link_libraries(package_parser_tests pkg_parser kyty_test_gtest zlib_static)
 
 add_kyty_full_emulator_test(kernel_module_info_tests "${KYTY_TESTS_DIR}/KernelModuleInfoTests.cpp")
 target_link_libraries(kernel_module_info_tests kyty_test_gtest)
