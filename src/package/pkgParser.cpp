@@ -1445,17 +1445,21 @@ uint32_t PkgParser::ExtractDataFirst(const std::string& pkg_path,
         }
     }
 
-    if (!ScanLoadCache(output_dir, pkg_path, outer)) {
+    const bool carve_only = std::getenv("KYTY_PKG_CARVE_ONLY") != nullptr;
+    if (!carve_only && !ScanLoadCache(output_dir, pkg_path, outer)) {
         if (!ScanLocateTableKnown(outer, outer_root_inode, outer_inode_blocks)) {
             if (!ScanLocateTable(outer)) { LOGF("PKG: outer inode table not found - carving content"); return ScanCarveGame(pkg_path, pfs_segment_offset, carve_end, output_dir); }
         }
         ScanSaveCache(output_dir, pkg_path, outer);
     }
+    if (carve_only) {
+        LOGF("PKG: carve-only requested - extracting by content signatures");
+        return ScanCarveGame(pkg_path, pfs_segment_offset, carve_end, output_dir);
+    }
     if (std::getenv("KYTY_PKG_SCAN_ONLY") != nullptr) {
         // Validation mode: stop once the metadata location is known and cached.
         return 1;
     }
-
     // Read the outer root directory and find pfs_image.dat.
     ScanInodeInfo root{};
     if (!ScanGetInode(outer, outer.root_ino, root)) return 0;
