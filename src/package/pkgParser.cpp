@@ -1451,6 +1451,10 @@ uint32_t PkgParser::ExtractDataFirst(const std::string& pkg_path,
         }
         ScanSaveCache(output_dir, pkg_path, outer);
     }
+    if (std::getenv("KYTY_PKG_SCAN_ONLY") != nullptr) {
+        // Validation mode: stop once the metadata location is known and cached.
+        return 1;
+    }
 
     // Read the outer root directory and find pfs_image.dat.
     ScanInodeInfo root{};
