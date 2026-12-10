@@ -451,6 +451,7 @@ struct ScanImage {
     bool     dir_inode_first = true; // dirent field order
     uint32_t root_ino  = 0;
     std::map<uint32_t, uint64_t> inode_abs; // inode number -> absolute file offset
+    std::map<uint32_t, ScanInodeInfo> inode_cache; // parsed inodes, shared by passes
 };
 
 bool ScanRead(ScanImage& img, uint64_t abs_off, uint64_t n, uint8_t* out) {
@@ -589,6 +590,69 @@ bool ScanRootRefsBlock(ScanImage& img, const ScanInodeInfo& root, uint64_t dir_b
     return false;
 }
 
+// Fast path: the superblock already names the root inode and bounds the inode
+// table. Look only there instead of reading the whole segment block by block
+// (a full scan reads tens of percent of a large package with tiny reads).
+// Validates the candidate root inode against its first directory block.
+bool ScanLocateTableKnown(ScanImage& img, uint32_t root_inode, uint64_t inode_blocks) {
+    if (root_inode == 0) return false;
+    uint64_t max_b = img.nblocks - 1;
+    if (inode_blocks > 0) {
+        max_b = std::min<uint64_t>(max_b, inode_blocks + 2);
+    } else {
+        max_b = std::min<uint64_t>(max_b, 8);
+    }
+    const size_t read_len = 32 * 0x310;
+    std::vector<uint8_t> buf(read_len);
+    std::vector<uint8_t> dir_blk(img.bsize);
+    for (int s = 0; s < 2; ++s) {
+        const int stride = s == 0 ? 0x310 : 0xA8;
+        for (uint64_t b = 1; b <= max_b; ++b) {
+            const uint64_t off = img.base + b * img.bsize;
+            if (!ScanRead(img, off, read_len, buf.data())) continue;
+            std::map<uint32_t, uint64_t> cand;
+            int run = 0;
+            for (size_t k = 0; k * stride + stride <= read_len && run < 64; ++k) {
+                ScanInodeInfo ino = ScanParseRec(buf.data() + k * stride, stride);
+                if (!ScanInodeSane(img, ino)) break;
+                cand[ino.number] = off + k * stride;
+                ++run;
+            }
+            auto root_it = cand.find(root_inode);
+            if (root_it == cand.end()) continue;
+            uint8_t rec[0x310];
+            if (!ScanRead(img, root_it->second, stride, rec)) continue;
+            ScanInodeInfo root = ScanParseRec(rec, stride);
+            if ((root.mode & 0xF000) != INODE_MODE_DIR) continue;
+            // The root inode must point at a block starting with "." / "..".
+            int64_t first = 0;
+            for (int i = 0; i < 12; ++i) {
+                if (root.db[i] > 0) { first = root.db[i]; break; }
+            }
+            if (first <= 0 || static_cast<uint64_t>(first) >= img.nblocks) continue;
+            if (!ScanRead(img, img.base + static_cast<uint64_t>(first) * img.bsize, img.bsize,
+                          dir_blk.data())) continue;
+            bool order = false;
+            uint32_t rino = 0;
+            for (int o = 0; o < 2 && rino == 0; ++o) {
+                const bool inode_first = (o == 0);
+                if (ScanProbeRootDir(dir_blk.data(), 64, inode_first, &rino)) order = inode_first;
+            }
+            if (rino == 0) continue;
+            img.stride = stride;
+            img.table_start = off;
+            img.dir_inode_first = order;
+            img.root_ino = root_inode;
+            img.inode_abs.clear();
+            for (const auto& kv : cand) img.inode_abs[kv.first] = kv.second;
+            LOGF("PKG: scan-image inode table block %llu stride=0x%X (%u inodes, known geometry)",
+                 static_cast<unsigned long long>(b), stride, run);
+            return true;
+        }
+    }
+    return false;
+}
+
 // Step A: find the root directory block by scanning for "." / "..".
 bool ScanLocateRoot(ScanImage& img) {
     const uint64_t max_blocks = std::min<uint64_t>(img.nblocks, (img.limit - img.base) / img.bsize);
@@ -661,11 +725,17 @@ bool ScanLocateTable(ScanImage& img) {
 }
 
 bool ScanGetInode(ScanImage& img, uint32_t num, ScanInodeInfo& out) {
+    auto cached = img.inode_cache.find(num);
+    if (cached != img.inode_cache.end()) {
+        out = cached->second;
+        return true;
+    }
     auto it = img.inode_abs.find(num);
     if (it != img.inode_abs.end()) {
         std::vector<uint8_t> rec(img.stride);
         if (!ScanRead(img, it->second, img.stride, rec.data())) return false;
         out = ScanParseRec(rec.data(), img.stride);
+        img.inode_cache[num] = out;
         return true;
     }
     // Dense-table fallback: record N-1 of the table is inode N when the table is
@@ -677,6 +747,7 @@ bool ScanGetInode(ScanImage& img, uint32_t num, ScanInodeInfo& out) {
             auto ino = ScanParseRec(rec.data(), img.stride);
             if (ino.number == num && ScanInodeSane(img, ino)) {
                 img.inode_abs[num] = off;
+                img.inode_cache[num] = ino;
                 out = ino;
                 return true;
             }
@@ -827,8 +898,10 @@ uint32_t ScanExtractImage(const std::string& pkg_path, uint64_t base, uint64_t l
          static_cast<unsigned long long>(img.base), static_cast<unsigned long long>(img.sb_abs),
          img.version, img.mode, img.bsize, static_cast<unsigned long long>(img.nblocks));
 
-    if (!ScanLocateRoot(img))  { LOGF("PKG: scan-image: root dir block not found"); return 0; }
-    if (!ScanLocateTable(img)) { LOGF("PKG: scan-image: inode table not found"); return 0; }
+    if (!ScanLocateTableKnown(img, static_cast<uint32_t>(ReadLe64(sb + 0x48)), ReadLe64(sb + 0x40))) {
+        if (!ScanLocateRoot(img))  { LOGF("PKG: scan-image: root dir block not found"); return 0; }
+        if (!ScanLocateTable(img)) { LOGF("PKG: scan-image: inode table not found"); return 0; }
+    }
 
     return ScanExtractTree(img, img.root_ino, out_dir);
 }
@@ -1037,6 +1110,8 @@ uint32_t PkgParser::ExtractDataFirst(const std::string& pkg_path,
     outer.f.open(pkg_path, std::ios::binary);
     if (!outer.f) { LOGF("PKG: cannot open %s", pkg_path.c_str()); return 0; }
 
+    uint32_t outer_root_inode   = 0;
+    uint64_t outer_inode_blocks = 0;
     {
         uint8_t sb[0x380];
         if (!ScanRead(outer, superblock_offset, sizeof(sb), sb)) return 0;
@@ -1047,6 +1122,8 @@ uint32_t PkgParser::ExtractDataFirst(const std::string& pkg_path,
         outer.nblocks = ReadLe64(sb + 0x28);
         outer.nblocks = std::max(outer.nblocks, ReadLe64(sb + 0x38));
         outer.ninodes = ReadLe64(sb + 0x30);
+        outer_root_inode   = static_cast<uint32_t>(ReadLe64(sb + 0x48));
+        outer_inode_blocks = ReadLe64(sb + 0x40);
         if (outer.bsize == 0 || outer.bsize > 0x100000) return 0;
         const uint64_t readable = pfs_segment_size / outer.bsize;
         if (outer.nblocks == 0 || outer.nblocks > readable) outer.nblocks = readable;
@@ -1058,8 +1135,10 @@ uint32_t PkgParser::ExtractDataFirst(const std::string& pkg_path,
         }
     }
 
-    if (!ScanLocateRoot(outer)) { LOGF("PKG: outer root dir not found - carving content"); return ScanCarveGame(pkg_path, pfs_segment_offset, carve_end, output_dir); }
-    if (!ScanLocateTable(outer)) { LOGF("PKG: outer inode table not found - carving content"); return ScanCarveGame(pkg_path, pfs_segment_offset, carve_end, output_dir); }
+    if (!ScanLocateTableKnown(outer, outer_root_inode, outer_inode_blocks)) {
+        if (!ScanLocateRoot(outer)) { LOGF("PKG: outer root dir not found - carving content"); return ScanCarveGame(pkg_path, pfs_segment_offset, carve_end, output_dir); }
+        if (!ScanLocateTable(outer)) { LOGF("PKG: outer inode table not found - carving content"); return ScanCarveGame(pkg_path, pfs_segment_offset, carve_end, output_dir); }
+    }
 
     // Read the outer root directory and find pfs_image.dat.
     ScanInodeInfo root{};
