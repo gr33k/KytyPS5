@@ -1310,6 +1310,46 @@ uint64_t ElfFullSpan(std::ifstream& f, uint64_t abs_off, const uint8_t* hdr) {
     return extent;
 }
 
+// True when the ELF's PT_DYNAMIC holds a standard dynamic array with the
+// strtab/symtab entries the linker needs (a linkable image, not a post-load
+// dump whose dynamic area was reused for relocations).
+bool ElfDynamicLooksValid(std::ifstream& f, uint64_t abs_off, const uint8_t* hdr) {
+    uint64_t phoff = 0; std::memcpy(&phoff, hdr + 0x20, 8);
+    uint16_t phentsize = 0; std::memcpy(&phentsize, hdr + 0x36, 2);
+    uint16_t phnum = 0;     std::memcpy(&phnum,     hdr + 0x38, 2);
+    if (phoff == 0 || phentsize < 0x38 || phnum == 0) return false;
+    std::vector<uint8_t> phbuf(static_cast<size_t>(phentsize) * phnum);
+    f.clear();
+    f.seekg(static_cast<std::streamoff>(abs_off + phoff), std::ios::beg);
+    f.read(reinterpret_cast<char*>(phbuf.data()), static_cast<std::streamsize>(phbuf.size()));
+    if (static_cast<size_t>(f.gcount()) < phbuf.size()) return false;
+    for (uint16_t i = 0; i < phnum; ++i) {
+        const uint8_t* ph = phbuf.data() + i * phentsize;
+        uint32_t p_type = 0; std::memcpy(&p_type, ph, 4);
+        if (p_type != 2) continue; // PT_DYNAMIC
+        uint64_t p_offset = 0, p_filesz = 0;
+        std::memcpy(&p_offset, ph + 0x08, 8);
+        std::memcpy(&p_filesz, ph + 0x20, 8);
+        if (p_filesz < 16 || p_filesz > 0x10000) return false;
+        std::vector<uint8_t> dyn(static_cast<size_t>(p_filesz));
+        f.clear();
+        f.seekg(static_cast<std::streamoff>(abs_off + p_offset), std::ios::beg);
+        f.read(reinterpret_cast<char*>(dyn.data()), static_cast<std::streamsize>(dyn.size()));
+        if (static_cast<size_t>(f.gcount()) < dyn.size()) return false;
+        bool has_strtab = false, has_symtab = false;
+        for (size_t o = 0; o + 16 <= dyn.size(); o += 16) {
+            int64_t tag = 0; uint64_t val = 0;
+            std::memcpy(&tag, dyn.data() + o, 8);
+            std::memcpy(&val, dyn.data() + o + 8, 8);
+            if (tag == 0) break;
+            if (tag == 5 && val != 0) has_strtab = true;  // DT_STRTAB
+            if (tag == 6 && val != 0) has_symtab = true;  // DT_SYMTAB
+        }
+        return has_strtab && has_symtab;
+    }
+    return false;
+}
+
 uint32_t ScanCarveGame(const std::string& pkg_path, uint64_t seg_base, uint64_t seg_end,
                        const std::string& output_dir) {
     std::ifstream f(pkg_path, std::ios::binary);
@@ -1319,6 +1359,7 @@ uint32_t ScanCarveGame(const std::string& pkg_path, uint64_t seg_base, uint64_t 
     uint64_t pos = seg_base;
 
     uint64_t elf_off = UINT64_MAX, elf_span = 0;
+    bool     elf_valid = false;
     uint64_t json_off = UINT64_MAX, json_len = 0;
     uint64_t png_off = UINT64_MAX, png_end = UINT64_MAX;
 
@@ -1330,10 +1371,21 @@ uint32_t ScanCarveGame(const std::string& pkg_path, uint64_t seg_base, uint64_t 
         const size_t got = static_cast<size_t>(f.gcount());
         if (got < 16) break;
         for (size_t i = 0; i + 16 <= got; ++i) {
-            // ELF (first sane one wins; eboot is the only 64-bit ELF in the payload area)
+            // ELF (a package can hold several; a linkable one with a real
+            // dynamic array beats a larger post-load dump)
             if (buf[i]==0x7F && buf[i+1]==0x45 && buf[i+2]==0x4C && buf[i+3]==0x46 && buf[i+4]==0x02) {
                 const uint64_t span = ElfSpan(buf.data() + i, got - i);
-                if (span != 0 && span < (1ull << 34) && span > elf_span) { elf_off = pos + i; elf_span = span; }
+                if (span >= 0x10000 && span < (1ull << 34)) {
+                    const bool valid_dyn = ElfDynamicLooksValid(f, pos + i, buf.data() + i);
+                    LOGF("PKG: ELF candidate @0x%llX span=0x%llX dynamic=%s",
+                         static_cast<unsigned long long>(pos + i),
+                         static_cast<unsigned long long>(span), valid_dyn ? "valid" : "unusable");
+                    if ((valid_dyn && !elf_valid) || (valid_dyn == elf_valid && span > elf_span)) {
+                        elf_off   = pos + i;
+                        elf_span  = span;
+                        elf_valid = valid_dyn;
+                    }
+                }
             }
             // param.json: '{' ... "contentId"/"titleId" nearby
             if (json_off == UINT64_MAX && buf[i] == static_cast<uint8_t>('{')) {
@@ -1387,7 +1439,7 @@ uint32_t ScanCarveGame(const std::string& pkg_path, uint64_t seg_base, uint64_t 
         f.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
         const uint64_t full = ElfFullSpan(f, elf_off, hdr);
         const uint64_t capped = std::min<uint64_t>(full, 512ull << 20);
-        if (CarveCopy(f, elf_off, capped, (root / "eboot.bin").string()) == capped) { ++n; LOGF("PKG: carved eboot.bin (%llu bytes @0x%llX)", (unsigned long long)capped, (unsigned long long)elf_off); }
+        if (CarveCopy(f, elf_off, capped, (root / "eboot.bin").string()) == capped) { ++n; LOGF("PKG: carved eboot.bin (%llu bytes @0x%llX, dynamic %s)", (unsigned long long)capped, (unsigned long long)elf_off, elf_valid ? "valid" : "unusable"); }
     }
     if (json_off != UINT64_MAX && json_len > 0 && json_len < (1 << 20)) {
         if (CarveCopy(f, json_off, json_len, (root / "sce_sys" / "param.json").string()) == json_len) { ++n; LOGF("PKG: carved sce_sys/param.json (%llu bytes)", (unsigned long long)json_len); }
