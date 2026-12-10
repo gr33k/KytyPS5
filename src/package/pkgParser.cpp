@@ -746,108 +746,149 @@ bool ScanLocateTableKnown(ScanImage& img, uint32_t root_inode, uint64_t inode_bl
     return false;
 }
 
-// Step A: find the root directory block by scanning for "." / "..".
-// max_scan_blocks bounds the first pass: PFS directory blocks live near the
-// start of the image, so scanning a large segment block by block is only a
-// last resort.
-bool ScanLocateRoot(ScanImage& img, uint64_t max_scan_blocks = UINT64_MAX) {
-    const uint64_t max_blocks = std::min<uint64_t>(
-        {img.nblocks, (img.limit - img.base) / img.bsize, max_scan_blocks});
-    std::vector<uint8_t> blk(img.bsize);
-    for (uint64_t b = 0; b < max_blocks; ++b) {
-        const uint64_t off = img.base + b * img.bsize;
-        if (!ScanRead(img, off, 64, blk.data())) { break; } // only need the first entries
-        bool order = false;
-        uint32_t rino = 0;
-        for (int o = 0; o < 2; ++o) {
-            const bool inode_first = (o == 0);
-            if (ScanProbeRootDir(blk.data(), 64, inode_first, &rino)) { order = inode_first; break; }
+
+// Step B: locate the inode table (cross-checked vs root dir block). The range
+// is read sequentially in multi-megabyte chunks (HDD friendly) and both inode
+// strides are tried over the same data.
+bool ScanLocateTableRange(ScanImage& img, uint64_t lo, uint64_t hi) {
+    const uint64_t dir_blk = img.inode_abs.count(0) ? img.inode_abs[0] : UINT64_MAX;
+    hi = std::min<uint64_t>(hi, img.nblocks - 1);
+    if (lo > hi) return false;
+    const uint64_t chunk_blocks = std::max<uint64_t>(1, (8u << 20) / img.bsize);
+    std::vector<uint8_t> buf;
+    std::vector<uint8_t> dir_blk_scratch(img.bsize);
+    for (uint64_t b0 = lo; b0 <= hi; b0 += chunk_blocks) {
+        const uint64_t count = std::min<uint64_t>(chunk_blocks, hi - b0 + 1);
+        buf.resize(static_cast<size_t>(count * img.bsize));
+        if (!ScanRead(img, img.base + b0 * img.bsize, buf.size(), buf.data())) continue;
+        if ((b0 & 0xFFFu) == 0) {
+            ::printf("KYTY_SCAN_BYTES=%llu\n",
+                     static_cast<unsigned long long>((b0 - lo) * img.bsize));
+            ::fflush(stdout);
         }
-        if (rino != 0) {
-            img.dir_inode_first = order;
-            img.root_ino = rino;
-            img.inode_abs.clear(); // table found in step B; dir block index cached in low bits
-            img.inode_abs[0] = b; // stash root dir block index under key 0 (no inode 0 exists)
-            LOGF("PKG: scan-image root dir at block %llu (inode %u, inode_first=%s)",
-                 static_cast<unsigned long long>(b), rino, order ? "yes" : "no");
-            return true;
+        for (int s = 0; s < 2; ++s) {
+            const int stride = s == 0 ? 0x310 : 0xA8;
+            for (uint64_t bb = 0; bb < count; ++bb) {
+                const uint8_t* block = buf.data() + bb * img.bsize;
+                const uint64_t off   = img.base + (b0 + bb) * img.bsize;
+                std::map<uint32_t, uint64_t> cand;
+                int run = 0;
+                for (size_t k = 0; k * stride + stride <= img.bsize && run < 64; ++k) {
+                    ScanInodeInfo ino = ScanParseRec(block + k * stride, stride);
+                    if (!ScanInodeSane(img, ino)) break;
+                    cand[ino.number] = off + k * stride;
+                    ++run;
+                }
+                if (run < 3) continue;
+                // Cross-check every candidate: when the root directory block is
+                // known, the root inode must reference it; otherwise validate a
+                // directory inode by the "." / ".." entries in its first data block.
+                for (const auto& kv : cand) {
+                    uint8_t rec[0x310];
+                    if (!ScanRead(img, kv.second, stride, rec)) continue;
+                    ScanInodeInfo ino = ScanParseRec(rec, stride);
+                    if ((ino.mode & 0xF000) != INODE_MODE_DIR && ino.mode != 3) continue;
+                    bool matched = false;
+                    if (dir_blk != UINT64_MAX) {
+                        matched = ScanRootRefsBlock(img, ino, dir_blk);
+                    } else {
+                        int64_t first = 0;
+                        for (int i = 0; i < 12; ++i) {
+                            if (ino.db[i] > 0) { first = ino.db[i]; break; }
+                        }
+                        bool order = false;
+                        uint32_t rino = 0;
+                        if (first > 0 && static_cast<uint64_t>(first) < img.nblocks &&
+                            ScanRead(img, img.base + static_cast<uint64_t>(first) * img.bsize,
+                                     img.bsize, dir_blk_scratch.data())) {
+                            for (int o = 0; o < 2 && rino == 0; ++o) {
+                                const bool inode_first = (o == 0);
+                                if (ScanProbeRootDir(dir_blk_scratch.data(), 64, inode_first, &rino)) {
+                                    order = inode_first;
+                                }
+                            }
+                        }
+                        if (rino != 0) {
+                            img.dir_inode_first = order;
+                            img.root_ino = rino;
+                            matched = true;
+                        }
+                    }
+                    if (matched) {
+                        img.stride = stride;
+                        img.table_start = off;
+                        img.inode_abs.clear();
+                        if (dir_blk != UINT64_MAX) img.inode_abs[0] = dir_blk; // keep dir block cache
+                        for (const auto& kv2 : cand) img.inode_abs[kv2.first] = kv2.second;
+                        LOGF("PKG: scan-image inode table block %llu stride=0x%X (%u inodes)",
+                             static_cast<unsigned long long>(b0 + bb), stride, run);
+                        return true;
+                    }
+                }
+            }
         }
     }
     return false;
 }
 
-// Step B: locate the inode table near the superblock (cross-checked vs root dir block).
-bool ScanLocateTable(ScanImage& img, uint64_t max_scan_blocks = UINT64_MAX) {
-    const uint64_t dir_blk = img.inode_abs.count(0) ? img.inode_abs[0] : UINT64_MAX;
-    const uint64_t sb_blk = (img.sb_abs - img.base) / img.bsize;
-    const uint64_t lo = 0;
-    const uint64_t hi = std::min<uint64_t>(img.nblocks - 1, max_scan_blocks);
-    (void)sb_blk; // whole-segment scan: NAPS places the table far from the superblock
-    const size_t read_len = 32 * 0x310; // enough for 32 S64 or ~118 D32 candidates
-    std::vector<uint8_t> buf(read_len);
-    std::vector<uint8_t> dir_blk_scratch(img.bsize);
-    for (int s = 0; s < 2; ++s) {
-        const int stride = s == 0 ? 0x310 : 0xA8;
-        for (uint64_t b = lo; b <= hi; ++b) {
-            const uint64_t off = img.base + b * img.bsize;
-            if (!ScanRead(img, off, read_len, buf.data())) continue;
-            std::map<uint32_t, uint64_t> cand;
-            int run = 0;
-            for (size_t k = 0; k * stride + stride <= read_len && run < 64; ++k) {
-                ScanInodeInfo ino = ScanParseRec(buf.data() + k * stride, stride);
-                if (!ScanInodeSane(img, ino)) break;
-                cand[ino.number] = off + k * stride;
-                ++run;
-            }
-            if (run < 3) continue;
-            // Cross-check every candidate: when the root directory block is
-            // known, the root inode must reference it; otherwise validate a
-            // directory inode by the "." / ".." entries in its first data block.
-            for (const auto& kv : cand) {
-                uint8_t rec[0x310];
-                if (!ScanRead(img, kv.second, stride, rec)) continue;
-                ScanInodeInfo ino = ScanParseRec(rec, stride);
-                if ((ino.mode & 0xF000) != INODE_MODE_DIR && ino.mode != 3) continue;
-                bool matched = false;
-                if (dir_blk != UINT64_MAX) {
-                    matched = ScanRootRefsBlock(img, ino, dir_blk);
-                } else {
-                    int64_t first = 0;
-                    for (int i = 0; i < 12; ++i) {
-                        if (ino.db[i] > 0) { first = ino.db[i]; break; }
-                    }
-                    bool order = false;
-                    uint32_t rino = 0;
-                    if (first > 0 && static_cast<uint64_t>(first) < img.nblocks &&
-                        ScanRead(img, img.base + static_cast<uint64_t>(first) * img.bsize,
-                                 img.bsize, dir_blk_scratch.data())) {
-                        for (int o = 0; o < 2 && rino == 0; ++o) {
-                            const bool inode_first = (o == 0);
-                            if (ScanProbeRootDir(dir_blk_scratch.data(), 64, inode_first, &rino)) {
-                                order = inode_first;
-                            }
-                        }
-                    }
-                    if (rino != 0) {
-                        img.dir_inode_first = order;
-                        img.root_ino = rino;
-                        matched = true;
-                    }
-                }
-                if (matched) {
-                    img.stride = stride;
-                    img.table_start = off;
-                    img.inode_abs.clear();
-                    if (dir_blk != UINT64_MAX) img.inode_abs[0] = dir_blk; // keep dir block cache
-                    for (const auto& kv2 : cand) img.inode_abs[kv2.first] = kv2.second;
-                    LOGF("PKG: scan-image inode table block %llu stride=0x%X (%u inodes)",
-                         static_cast<unsigned long long>(b), stride, run);
-                    return true;
-                }
-            }
-        }
+// Locate the inode table, trying the most likely regions first: the blocks
+// around the superblock (data-first images keep metadata near it), then the
+// start of the block space, and only then the whole segment.
+bool ScanLocateTable(ScanImage& img) {
+    const uint64_t sb_blk =
+        (img.sb_abs >= img.base && img.bsize != 0) ? (img.sb_abs - img.base) / img.bsize : 0;
+    constexpr uint64_t kWindow = 1024; // ~64 MB around the superblock
+    if (ScanLocateTableRange(img, sb_blk > kWindow ? sb_blk - kWindow : 0, sb_blk + kWindow)) {
+        return true;
     }
-    return false;
+    if (ScanLocateTableRange(img, 0, 4096)) {
+        return true;
+    }
+    return ScanLocateTableRange(img, 0, UINT64_MAX);
+}
+
+// Persist/restore the discovered metadata so a retried install skips the scan.
+void ScanSaveCache(const std::string& out_dir, const std::string& pkg_path,
+                   const ScanImage& img) {
+    std::error_code size_ec;
+    const auto size = std::filesystem::file_size(pkg_path, size_ec);
+    if (size_ec) return;
+    std::error_code ec;
+    std::filesystem::create_directories(out_dir, ec);
+    std::ofstream out(std::filesystem::path(out_dir) / "_kyty_scan_cache.txt", std::ios::trunc);
+    if (!out) return;
+    out << "pkg=" << pkg_path << "\n"
+        << "size=" << size << "\n"
+        << "table_start=" << img.table_start << "\n"
+        << "stride=" << img.stride << "\n"
+        << "root=" << img.root_ino << "\n"
+        << "order=" << (img.dir_inode_first ? 1 : 0) << "\n";
+}
+
+bool ScanLoadCache(const std::string& out_dir, const std::string& pkg_path, ScanImage& img) {
+    std::ifstream in(std::filesystem::path(out_dir) / "_kyty_scan_cache.txt");
+    if (!in) return false;
+    std::map<std::string, std::string> kv;
+    std::string line;
+    while (std::getline(in, line)) {
+        const auto eq = line.find('=');
+        if (eq != std::string::npos) kv[line.substr(0, eq)] = line.substr(eq + 1);
+    }
+    std::error_code size_ec;
+    const auto size = std::filesystem::file_size(pkg_path, size_ec);
+    if (size_ec || kv["pkg"] != pkg_path || kv["size"] != std::to_string(size)) return false;
+    try {
+        img.table_start = std::stoull(kv["table_start"]);
+        img.stride = std::stoi(kv["stride"]);
+        img.root_ino = static_cast<uint32_t>(std::stoul(kv["root"]));
+        img.dir_inode_first = kv["order"] == "1";
+    } catch (...) {
+        return false;
+    }
+    if (img.table_start == 0 || img.stride == 0 || img.root_ino == 0) return false;
+    LOGF("PKG: reusing cached scan metadata (table=0x%llX stride=0x%X root=0x%X)",
+         static_cast<unsigned long long>(img.table_start), img.stride, img.root_ino);
+    return true;
 }
 
 // Read one inode record through 4 MiB windows of the inode table. Per-record
@@ -1153,7 +1194,7 @@ uint32_t ScanExtractImage(const std::string& pkg_path, uint64_t base, uint64_t l
          img.version, img.mode, img.bsize, static_cast<unsigned long long>(img.nblocks));
 
     if (!ScanLocateTableKnown(img, static_cast<uint32_t>(ReadLe64(sb + 0x48)), ReadLe64(sb + 0x40))) {
-        if (!ScanLocateTable(img, 4096) && !ScanLocateTable(img)) { LOGF("PKG: scan-image: inode table not found"); return 0; }
+        if (!ScanLocateTable(img)) { LOGF("PKG: scan-image: inode table not found"); return 0; }
     }
 
     return ScanExtractTree(img, img.root_ino, out_dir);
@@ -1404,8 +1445,11 @@ uint32_t PkgParser::ExtractDataFirst(const std::string& pkg_path,
         }
     }
 
-    if (!ScanLocateTableKnown(outer, outer_root_inode, outer_inode_blocks)) {
-        if (!ScanLocateTable(outer, 4096) && !ScanLocateTable(outer)) { LOGF("PKG: outer inode table not found - carving content"); return ScanCarveGame(pkg_path, pfs_segment_offset, carve_end, output_dir); }
+    if (!ScanLoadCache(output_dir, pkg_path, outer)) {
+        if (!ScanLocateTableKnown(outer, outer_root_inode, outer_inode_blocks)) {
+            if (!ScanLocateTable(outer)) { LOGF("PKG: outer inode table not found - carving content"); return ScanCarveGame(pkg_path, pfs_segment_offset, carve_end, output_dir); }
+        }
+        ScanSaveCache(output_dir, pkg_path, outer);
     }
 
     // Read the outer root directory and find pfs_image.dat.
