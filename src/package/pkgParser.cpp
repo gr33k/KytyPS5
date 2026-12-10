@@ -785,6 +785,7 @@ bool ScanLocateTable(ScanImage& img, uint64_t max_scan_blocks = UINT64_MAX) {
     (void)sb_blk; // whole-segment scan: NAPS places the table far from the superblock
     const size_t read_len = 32 * 0x310; // enough for 32 S64 or ~118 D32 candidates
     std::vector<uint8_t> buf(read_len);
+    std::vector<uint8_t> dir_blk_scratch(img.bsize);
     for (int s = 0; s < 2; ++s) {
         const int stride = s == 0 ? 0x310 : 0xA8;
         for (uint64_t b = lo; b <= hi; ++b) {
@@ -799,17 +800,45 @@ bool ScanLocateTable(ScanImage& img, uint64_t max_scan_blocks = UINT64_MAX) {
                 ++run;
             }
             if (run < 3) continue;
-            // cross-check every candidate: find root dir inode referencing dir_blk
+            // Cross-check every candidate: when the root directory block is
+            // known, the root inode must reference it; otherwise validate a
+            // directory inode by the "." / ".." entries in its first data block.
             for (const auto& kv : cand) {
                 uint8_t rec[0x310];
                 if (!ScanRead(img, kv.second, stride, rec)) continue;
                 ScanInodeInfo ino = ScanParseRec(rec, stride);
                 if ((ino.mode & 0xF000) != INODE_MODE_DIR && ino.mode != 3) continue;
-                if (dir_blk != UINT64_MAX && ScanRootRefsBlock(img, ino, dir_blk)) {
+                bool matched = false;
+                if (dir_blk != UINT64_MAX) {
+                    matched = ScanRootRefsBlock(img, ino, dir_blk);
+                } else {
+                    int64_t first = 0;
+                    for (int i = 0; i < 12; ++i) {
+                        if (ino.db[i] > 0) { first = ino.db[i]; break; }
+                    }
+                    bool order = false;
+                    uint32_t rino = 0;
+                    if (first > 0 && static_cast<uint64_t>(first) < img.nblocks &&
+                        ScanRead(img, img.base + static_cast<uint64_t>(first) * img.bsize,
+                                 img.bsize, dir_blk_scratch.data())) {
+                        for (int o = 0; o < 2 && rino == 0; ++o) {
+                            const bool inode_first = (o == 0);
+                            if (ScanProbeRootDir(dir_blk_scratch.data(), 64, inode_first, &rino)) {
+                                order = inode_first;
+                            }
+                        }
+                    }
+                    if (rino != 0) {
+                        img.dir_inode_first = order;
+                        img.root_ino = rino;
+                        matched = true;
+                    }
+                }
+                if (matched) {
                     img.stride = stride;
                     img.table_start = off;
                     img.inode_abs.clear();
-                    img.inode_abs[0] = dir_blk; // keep dir block cache
+                    if (dir_blk != UINT64_MAX) img.inode_abs[0] = dir_blk; // keep dir block cache
                     for (const auto& kv2 : cand) img.inode_abs[kv2.first] = kv2.second;
                     LOGF("PKG: scan-image inode table block %llu stride=0x%X (%u inodes)",
                          static_cast<unsigned long long>(b), stride, run);
@@ -1124,7 +1153,6 @@ uint32_t ScanExtractImage(const std::string& pkg_path, uint64_t base, uint64_t l
          img.version, img.mode, img.bsize, static_cast<unsigned long long>(img.nblocks));
 
     if (!ScanLocateTableKnown(img, static_cast<uint32_t>(ReadLe64(sb + 0x48)), ReadLe64(sb + 0x40))) {
-        if (!ScanLocateRoot(img, 4096) && !ScanLocateRoot(img))  { LOGF("PKG: scan-image: root dir block not found"); return 0; }
         if (!ScanLocateTable(img, 4096) && !ScanLocateTable(img)) { LOGF("PKG: scan-image: inode table not found"); return 0; }
     }
 
@@ -1377,7 +1405,6 @@ uint32_t PkgParser::ExtractDataFirst(const std::string& pkg_path,
     }
 
     if (!ScanLocateTableKnown(outer, outer_root_inode, outer_inode_blocks)) {
-        if (!ScanLocateRoot(outer, 4096) && !ScanLocateRoot(outer)) { LOGF("PKG: outer root dir not found - carving content"); return ScanCarveGame(pkg_path, pfs_segment_offset, carve_end, output_dir); }
         if (!ScanLocateTable(outer, 4096) && !ScanLocateTable(outer)) { LOGF("PKG: outer inode table not found - carving content"); return ScanCarveGame(pkg_path, pfs_segment_offset, carve_end, output_dir); }
     }
 
