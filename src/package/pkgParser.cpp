@@ -1335,11 +1335,15 @@ uint32_t ScanCarveGame(const std::string& pkg_path, uint64_t seg_base, uint64_t 
                 const uint64_t span = ElfSpan(buf.data() + i, got - i);
                 if (span != 0 && span < (1ull << 34) && span > elf_span) { elf_off = pos + i; elf_span = span; }
             }
-            // param.json: '{' ... "contentId" nearby
+            // param.json: '{' ... "contentId"/"titleId" nearby
             if (json_off == UINT64_MAX && buf[i] == static_cast<uint8_t>('{')) {
-                for (size_t j = i + 1; j + 10 <= got && j < i + 256; ++j) {
+                for (size_t j = i + 1; j + 10 <= got && j < i + 4096; ++j) {
                     if (buf[j] == static_cast<uint8_t>('"')) {
-                        if (got - j >= 10 && std::memcmp(buf.data() + j, "\"contentId\"", 10) == 0) {
+                        const bool content = got - j >= 10 &&
+                                             std::memcmp(buf.data() + j, "\"contentId\"", 10) == 0;
+                        const bool title = got - j >= 9 &&
+                                           std::memcmp(buf.data() + j, "\"titleId\"", 9) == 0;
+                        if (content || title) {
                             // find matching close brace (naive depth count, json here is flat/small)
                             int depth = 0; size_t end = 0;
                             for (size_t k = i; k < got && k < i + 0x2000; ++k) {
