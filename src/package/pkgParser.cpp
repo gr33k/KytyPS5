@@ -756,22 +756,61 @@ bool ScanGetInode(ScanImage& img, uint32_t num, ScanInodeInfo& out) {
     return false;
 }
 
-uint32_t ScanWriteFile(ScanImage& img, const ScanInodeInfo& ino, const std::string& out_path) {
+uint64_t ScanWriteFile(ScanImage& img, const ScanInodeInfo& ino, const std::string& out_path) {
+    // PFSC-compressed inode: its data blocks form one compressed stream.
+    if ((ino.flags & INODE_FLAG_COMPRESSED) != 0) {
+        auto chain = ScanChain(img, ino);
+        std::vector<uint8_t> stream;
+        std::vector<uint8_t> buf(img.bsize);
+        for (int64_t b : chain) {
+            const uint64_t off = img.base + static_cast<uint64_t>(b) * img.bsize;
+            if (!ScanRead(img, off, img.bsize, buf.data())) break;
+            stream.insert(stream.end(), buf.begin(), buf.end());
+        }
+        auto decoded = PfsParser::DecompressPfscStream(stream);
+        if (decoded.empty()) return 0;
+        if (decoded.size() > ino.size) decoded.resize(static_cast<size_t>(ino.size));
+        std::ofstream out(out_path, std::ios::binary | std::ios::trunc);
+        if (!out) return 0;
+        out.write(reinterpret_cast<const char*>(decoded.data()),
+                  static_cast<std::streamsize>(decoded.size()));
+        return decoded.size();
+    }
+
     std::ofstream out(out_path, std::ios::binary | std::ios::trunc);
     if (!out) return 0;
     auto chain = ScanChain(img, ino);
-    std::vector<uint8_t> blk(img.bsize);
     uint64_t remaining = ino.size;
-    for (int64_t b : chain) {
-        if (remaining == 0) break;
-        const uint64_t off = img.base + static_cast<uint64_t>(b) * img.bsize;
-        uint64_t take = std::min<uint64_t>(img.bsize, remaining);
-        if (!ScanRead(img, off, take, blk.data())) break;
-        out.write(reinterpret_cast<const char*>(blk.data()), static_cast<std::streamsize>(take));
-        remaining -= take;
+    uint64_t written = 0;
+    // Coalesce runs of consecutive blocks into multi-megabyte reads; per-block
+    // 64 KiB reads leave an HDD seeking instead of streaming.
+    constexpr uint64_t kChunk = 4 << 20;
+    std::vector<uint8_t> buf;
+    size_t i = 0;
+    while (i < chain.size() && remaining > 0) {
+        size_t j = i + 1;
+        while (j < chain.size() && chain[j] == chain[j - 1] + 1) {
+            ++j;
+        }
+        uint64_t run_bytes = std::min<uint64_t>((j - i) * img.bsize, remaining);
+        uint64_t run_off = img.base + static_cast<uint64_t>(chain[i]) * img.bsize;
+        while (run_bytes > 0) {
+            const size_t take = static_cast<size_t>(std::min<uint64_t>(run_bytes, kChunk));
+            buf.resize(take);
+            if (!ScanRead(img, run_off, take, buf.data())) {
+                out.close();
+                return written;
+            }
+            out.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(take));
+            run_off += take;
+            run_bytes -= take;
+            written += take;
+        }
+        remaining -= std::min<uint64_t>((j - i) * img.bsize, remaining);
+        i = j;
     }
     out.close();
-    return static_cast<uint32_t>(remaining == 0 ? 1 : 0);
+    return written;
 }
 
 bool ScanSafeName(const std::string& n) {
@@ -784,6 +823,8 @@ bool ScanSafeName(const std::string& n) {
 struct ScanProgress {
     uint32_t done  = 0;
     uint32_t total = 0;
+    uint64_t bytes_done  = 0;
+    uint64_t bytes_total = 0;
 };
 
 uint32_t ScanWalk(ScanImage& img, uint32_t dir_ino, const std::string& prefix,
@@ -811,16 +852,21 @@ uint32_t ScanWalk(ScanImage& img, uint32_t dir_ino, const std::string& prefix,
             } else if ((cino.mode & 0xF000) == INODE_MODE_FILE) {
                 std::error_code ec2;
                 std::filesystem::create_directories(dst.parent_path(), ec2);
-                if (ScanWriteFile(img, cino, dst.string())) {
+                const uint64_t written = ScanWriteFile(img, cino, dst.string());
+                if (written > 0) {
                     ++count;
                     LOGF("PKG:  extracted %s (%llu bytes)", rel.c_str(),
-                         static_cast<unsigned long long>(cino.size));
+                         static_cast<unsigned long long>(written));
                 } else {
                     LOGF("PKG:  failed to write %s", rel.c_str());
                 }
                 if (progress != nullptr) {
                     ++progress->done;
-                    ::printf("KYTY_PROGRESS=%u/%u\n", progress->done, progress->total);
+                    progress->bytes_done += written;
+                    ::printf("KYTY_PROGRESS=%llu/%llu\n",
+                             static_cast<unsigned long long>(progress->bytes_done),
+                             static_cast<unsigned long long>(progress->bytes_total));
+                    ::printf("KYTY_FILES=%u/%u\n", progress->done, progress->total);
                     ::fflush(stdout);
                 }
             }
@@ -829,14 +875,14 @@ uint32_t ScanWalk(ScanImage& img, uint32_t dir_ino, const std::string& prefix,
     return count;
 }
 
-// Count the files a ScanWalk over this tree would write, for progress totals.
-uint32_t ScanCountFiles(ScanImage& img, uint32_t dir_ino, int depth) {
-    if (depth > 16) return 0;
+// Count the files (and their logical bytes) a ScanWalk over this tree would
+// write, for progress totals.
+void ScanCountFiles(ScanImage& img, uint32_t dir_ino, int depth, ScanProgress& progress) {
+    if (depth > 16) return;
     ScanInodeInfo dino{};
-    if (!ScanGetInode(img, dir_ino, dino)) return 0;
+    if (!ScanGetInode(img, dir_ino, dino)) return;
     auto chain = ScanChain(img, dino);
     std::vector<uint8_t> blk(img.bsize);
-    uint32_t count = 0;
     for (int64_t b : chain) {
         if (!ScanRead(img, img.base + static_cast<uint64_t>(b) * img.bsize, img.bsize, blk.data())) break;
         std::vector<std::pair<std::string, uint32_t>> entries;
@@ -846,21 +892,25 @@ uint32_t ScanCountFiles(ScanImage& img, uint32_t dir_ino, int depth) {
             ScanInodeInfo cino{};
             if (!ScanGetInode(img, e.second, cino)) continue;
             if ((cino.mode & 0xF000) == INODE_MODE_DIR) {
-                count += ScanCountFiles(img, e.second, depth + 1);
+                ScanCountFiles(img, e.second, depth + 1, progress);
             } else if ((cino.mode & 0xF000) == INODE_MODE_FILE) {
-                ++count;
+                ++progress.total;
+                progress.bytes_total += cino.size;
             }
         }
     }
-    return count;
 }
 
 // Extract a whole tree with KYTY_PROGRESS lines the launcher turns into a
 // determinate progress bar.
 uint32_t ScanExtractTree(ScanImage& img, uint32_t root_ino, const std::string& out_dir) {
+    ::printf("KYTY_STAGE=scanning\n");
+    ::fflush(stdout);
     ScanProgress progress;
-    progress.total = ScanCountFiles(img, root_ino, 0);
-    ::printf("KYTY_PROGRESS=0/%u\n", progress.total);
+    ScanCountFiles(img, root_ino, 0, progress);
+    ::printf("KYTY_STAGE=extracting\n");
+    ::printf("KYTY_PROGRESS=0/%llu\n", static_cast<unsigned long long>(progress.bytes_total));
+    ::printf("KYTY_FILES=0/%u\n", progress.total);
     ::fflush(stdout);
     std::error_code ec;
     std::filesystem::create_directories(out_dir, ec);

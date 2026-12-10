@@ -152,7 +152,8 @@ ZEXTERN int ZEXPORT deflateInit(z_streamp strm, int level);
 ZEXTERN int ZEXPORT deflate(z_streamp strm, int flush);
 ZEXTERN int ZEXPORT deflateEnd(z_streamp strm);
 
-ZEXTERN int ZEXPORT inflateInit(z_streamp strm);
+ZEXTERN int ZEXPORT inflateInit_(z_streamp strm, const char *version, int stream_size);
+#define inflateInit(strm) inflateInit_((strm), ZLIB_VERSION, (int)sizeof(z_stream))
 ZEXTERN int ZEXPORT inflate(z_streamp strm, int flush);
 ZEXTERN int ZEXPORT inflateEnd(z_streamp strm);
 
@@ -189,8 +190,10 @@ ZEXTERN int ZEXPORT deflatePrime(z_streamp strm,
 ZEXTERN int ZEXPORT deflateSetHeader(z_streamp strm,
                                      gz_headerp head);
 
-ZEXTERN int ZEXPORT inflateInit2(z_streamp strm,
-                                 int windowBits);
+ZEXTERN int ZEXPORT inflateInit2_(z_streamp strm, int windowBits,
+                                  const char *version, int stream_size);
+#define inflateInit2(strm, windowBits) \
+        inflateInit2_((strm), (windowBits), ZLIB_VERSION, (int)sizeof(z_stream))
 ZEXTERN int ZEXPORT inflateSetDictionary(z_streamp strm,
                                          const Bytef *dictionary,
                                          uInt  dictLength);

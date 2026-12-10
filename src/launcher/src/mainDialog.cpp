@@ -1079,6 +1079,22 @@ void MainDialogPrivate::InstallPackage() {
 	// Extraction of large packages takes minutes, so run asynchronously behind a
 	// progress dialog that shows the parser's progress and the destination folder.
 	QString install_output;
+	QString pending_line;
+	qint64  bytes_done  = 0;
+	qint64  bytes_total = 0;
+	int     files_done  = 0;
+	int     files_total = 0;
+	QString stage       = QStringLiteral("scanning");
+	const auto format_bytes = [](qint64 bytes) {
+		if (bytes >= (qint64 {1} << 30)) {
+			return QStringLiteral("%1 GB").arg(bytes / double(qint64 {1} << 30), 0, 'f', 2);
+		}
+		if (bytes >= (qint64 {1} << 20)) {
+			return QStringLiteral("%1 MB").arg(bytes / double(qint64 {1} << 20), 0, 'f', 1);
+		}
+		return QStringLiteral("%1 KB").arg(bytes / 1024.0, 0, 'f', 0);
+	};
+
 	QProgressDialog progress(
 	    tr("Extracting package into:\n%1\n\nThis can take a while for large packages.")
 	        .arg(QDir::toNativeSeparators(extract_dir)),
@@ -1089,28 +1105,54 @@ void MainDialogPrivate::InstallPackage() {
 	progress.setAutoClose(false);
 	progress.setAutoReset(false);
 
+	const auto update_label = [&]() {
+		QString text;
+		if (stage == QLatin1String("scanning")) {
+			text = tr("Scanning package...\n\nThe package is read first; this is usually quick.");
+		} else {
+			text = tr("Extracting package into:\n%1").arg(QDir::toNativeSeparators(extract_dir));
+			if (bytes_total > 0) {
+				const qint64 permille = bytes_done * 1000 / bytes_total;
+				text += tr("\n\n%1%  (%2 of %3)")
+				            .arg(permille / 10.0, 0, 'f', 1)
+				            .arg(format_bytes(bytes_done), format_bytes(bytes_total));
+			}
+			if (files_total > 0) {
+				text += tr("  -  %1/%2 files").arg(files_done).arg(files_total);
+			}
+		}
+		progress.setLabelText(text);
+	};
+
 	connect(&install_process, &QProcess::readyReadStandardOutput, &progress, [&]() {
 		const auto chunk = install_process.readAllStandardOutput();
-		install_output += QString::fromLocal8Bit(chunk.constData(), chunk.size());
-		const auto lines = install_output.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
-		if (lines.isEmpty() || !lines.last().startsWith(QStringLiteral("KYTY_PROGRESS="))) {
-			return;
+		const auto text  = QString::fromLocal8Bit(chunk.constData(), chunk.size());
+		install_output += text;
+		pending_line += text;
+		auto lines = pending_line.split(QLatin1Char('\n'));
+		pending_line = lines.takeLast(); // keep the incomplete tail
+		for (const auto& line: lines) {
+			if (line.startsWith(QStringLiteral("KYTY_STAGE="))) {
+				stage = line.mid(11).trimmed();
+			} else if (line.startsWith(QStringLiteral("KYTY_PROGRESS="))) {
+				const auto parts = line.mid(14).split(QLatin1Char('/'));
+				if (parts.size() == 2) {
+					bytes_done  = parts.at(0).toLongLong();
+					bytes_total = parts.at(1).toLongLong();
+				}
+			} else if (line.startsWith(QStringLiteral("KYTY_FILES="))) {
+				const auto parts = line.mid(11).split(QLatin1Char('/'));
+				if (parts.size() == 2) {
+					files_done  = parts.at(0).toInt();
+					files_total = parts.at(1).toInt();
+				}
+			}
 		}
-		const auto parts = lines.last().mid(14).split(QLatin1Char('/'));
-		bool       ok_done = false;
-		bool       ok_total = false;
-		const int  done  = parts.value(0).toInt(&ok_done);
-		const int  total = parts.value(1).toInt(&ok_total);
-		if (parts.size() == 2 && ok_done && ok_total && total > 0) {
-			progress.setMaximum(total);
-			progress.setValue(done);
-			progress.setLabelText(
-			    tr("Extracting package into:\n%1\n\n%2 of %3 files (%4%)")
-			        .arg(QDir::toNativeSeparators(extract_dir))
-			        .arg(done)
-			        .arg(total)
-			        .arg(done * 100 / total));
+		if (bytes_total > 0) {
+			progress.setMaximum(1000);
+			progress.setValue(static_cast<int>(bytes_done * 1000 / bytes_total));
 		}
+		update_label();
 	});
 	connect(&install_process,
 	        qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
