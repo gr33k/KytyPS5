@@ -840,8 +840,14 @@ static VKAPI_ATTR vk::Bool32 VKAPI_CALL VulkanDebugMessengerCallback(
 		std::printf("\n");
 		std::fflush(stdout);
 #endif
-		EXIT("[Vulkan][%s][%u]: %s\n", severity_str, static_cast<uint32_t>(message_types),
-		     callback_data->pMessage);
+		if (std::getenv("KYTY_VK_VALIDATION_SOFT") != nullptr) {
+			// Debugging aid: keep running so one session captures every error.
+			LOGF_COLOR(severity_style, "[Vulkan][%s][%u]: %s\n", severity_str,
+			           static_cast<uint32_t>(message_types), callback_data->pMessage);
+		} else {
+			EXIT("[Vulkan][%s][%u]: %s\n", severity_str,
+			     static_cast<uint32_t>(message_types), callback_data->pMessage);
+		}
 	}
 
 	if (!skip) {

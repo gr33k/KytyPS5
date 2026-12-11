@@ -420,7 +420,42 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 		            static_cast<unsigned>(shader_stage_count),
 		            static_cast<unsigned>(rendering.color_count),
 		            rendering.depth_format != vk::Format::eUndefined ? "yes" : "no");
+		std::printf("  depth_format=%d stencil_format=%d color0=%d\n",
+		            static_cast<int>(rendering.depth_format),
+		            static_cast<int>(rendering.stencil_format),
+		            rendering.color_count > 0 ? static_cast<int>(rendering.color_formats[0]) : -1);
 		std::fflush(stdout);
+		// Diagnostic retry without a depth attachment: if this succeeds the depth
+		// state/format is what the driver rejects.
+		vk::GraphicsPipelineCreateInfo no_depth_info = pipeline_info;
+		vk::PipelineRenderingCreateInfo no_depth_rendering {};
+		no_depth_rendering.colorAttachmentCount    = rendering.color_count;
+		no_depth_rendering.pColorAttachmentFormats = rendering.color_formats.data();
+		no_depth_info.pNext           = &no_depth_rendering;
+		no_depth_info.pDepthStencilState = nullptr;
+		vk::Pipeline retry_pipeline;
+		const auto   retry_result = graphics.device.createGraphicsPipelines(
+		      driver_cache, 1, &no_depth_info, nullptr, &retry_pipeline);
+		std::printf("  retry without depth: %s\n",
+		            std::string(magic_enum::enum_name(retry_result)).c_str());
+		if (retry_result == vk::Result::eSuccess) {
+			graphics.device.destroyPipeline(retry_pipeline, nullptr);
+		}
+		// And with a 32-bit depth format instead of the requested one.
+		vk::GraphicsPipelineCreateInfo d32_info = pipeline_info;
+		vk::PipelineRenderingCreateInfo d32_rendering = rendering_info;
+		d32_rendering.depthAttachmentFormat   = vk::Format::eD32Sfloat;
+		d32_rendering.stencilAttachmentFormat = vk::Format::eUndefined;
+		d32_info.pNext = &d32_rendering;
+		vk::Pipeline d32_pipeline;
+		const auto   d32_result = graphics.device.createGraphicsPipelines(
+		      driver_cache, 1, &d32_info, nullptr, &d32_pipeline);
+		std::printf("  retry with D32_SFLOAT depth: %s\n",
+		            std::string(magic_enum::enum_name(d32_result)).c_str());
+		std::fflush(stdout);
+		if (d32_result == vk::Result::eSuccess) {
+			graphics.device.destroyPipeline(d32_pipeline, nullptr);
+		}
 	}
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
 

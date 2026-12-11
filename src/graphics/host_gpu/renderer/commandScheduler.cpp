@@ -5,6 +5,10 @@
 #include "graphics/host_gpu/graphicContext.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <deque>
+#include <mutex>
+#include <string>
 #include <optional>
 
 namespace Libs::Graphics {
@@ -286,7 +290,6 @@ bool CommandScheduler::IsFree(uint64_t tick) {
 void CommandScheduler::CheckActive() const {
 	EXIT_IF(!Active());
 }
-
 CommandBuffer& CommandScheduler::Current() {
 	EXIT_IF(m_command.IsInvalid());
 	return m_command;
@@ -336,6 +339,7 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::QueueSubmits);
 
 	if (result != vk::Result::eSuccess) {
+		DumpRecordedGpuWork();
 		EXIT("vkQueueSubmit failed: %s, tick=%" PRIu64 "\n", vk::to_string(result).c_str(), tick);
 	}
 
@@ -346,6 +350,34 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 void CommandScheduler::BeginNext() {
 	CheckActive();
 	BeginCommand();
+}
+
+// ---------------------------------------------------------------------------
+// Recent GPU work, printed when a submit fails so a hang can be attributed to
+// the shader that was running.
+// ---------------------------------------------------------------------------
+namespace {
+constexpr size_t kRecordedWorkLimit = 32;
+std::mutex       g_work_mutex;
+std::deque<std::string> g_recent_work;
+} // namespace
+
+void RecordGpuWork(const std::string& label) {
+	std::lock_guard lock(g_work_mutex);
+	g_recent_work.push_back(label);
+	if (g_recent_work.size() > kRecordedWorkLimit) {
+		g_recent_work.pop_front();
+	}
+}
+
+void DumpRecordedGpuWork() {
+	std::lock_guard lock(g_work_mutex);
+	std::printf("recent GPU work before failure:\n");
+	for (const auto& label: g_recent_work) {
+		std::printf("  %s\n", label.c_str());
+	}
+	std::fflush(stdout);
+	g_recent_work.clear();
 }
 
 } // namespace Libs::Graphics

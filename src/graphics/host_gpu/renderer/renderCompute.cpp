@@ -15,6 +15,7 @@
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+#include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -28,6 +29,7 @@
 #include "libs/errno.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -350,6 +352,20 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 			input_info.workgroup_counts[axis] = threads / size + (threads % size != 0u);
 		}
 	}
+	// Dispatch counts beyond the device limits are undefined behavior and can
+	// hang the GPU (a TDR), so clamp them.
+	{
+		const auto& limits = m_context.GetGraphics().GetPhysicalDeviceProperties().limits;
+		for (uint32_t axis = 0; axis < 3u; ++axis) {
+			const uint32_t max_count = limits.maxComputeWorkGroupCount[axis];
+			if (input_info.workgroup_counts[axis] > max_count) {
+				std::printf("compute dispatch clamped: group[%u] %u -> %u\n", axis,
+				            input_info.workgroup_counts[axis], max_count);
+				std::fflush(stdout);
+				input_info.workgroup_counts[axis] = max_count;
+			}
+		}
+	}
 	m_context.GetImageHeap().BeginDraw();
 	if (!m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info)) return;
 	if (use_thread_dimensions) {
@@ -399,6 +415,14 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	RebindImages(bindings);
 	BindSharedMemory(m_context, input_info, bindings);
 	RebindBuffers(bindings);
+
+	{
+		char work[160] = {};
+		std::snprintf(work, sizeof(work), "compute shader=0x%llX groups=%ux%ux%u",
+		              static_cast<unsigned long long>(input_info.stage.module->id),
+		              thread_group_x, thread_group_y, thread_group_z);
+		RecordGpuWork(work);
+	}
 
 	const auto vk_buffer = buffer.Handle();
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,

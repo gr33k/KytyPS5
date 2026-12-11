@@ -9,3 +9,7 @@ _PipelineCache/
 CMakeUserPresets.json
 compatibility_db.json
 compatibility_overrides.json
+
+_DownloadData/
+_SaveData/
+_TempData/

@@ -100,6 +100,11 @@ private:
 	OperationState               m_operation_state      = OperationState::Open;
 };
 
+// Recent GPU work ring, printed when a submit fails so a hang can be
+// attributed to the shader that was running.
+void RecordGpuWork(const std::string& label);
+void DumpRecordedGpuWork();
+
 } // namespace Libs::Graphics
 
 #endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_COMMANDSCHEDULER_H_
