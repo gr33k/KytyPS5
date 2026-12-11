@@ -660,6 +660,27 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 	if (info->type == Common::HostException::ExceptionType::AccessViolation) {
 		using CoreAccess = Common::HostException::AccessViolationType;
 		using GpuAccess  = Libs::Graphics::PageFaultAccess;
+		// Triage: a write to address 0 from a `mov dword ptr [0], imm32` stub is a
+		// deliberate crash in an error path. Skip the instruction so the caller's
+		// error handling runs and the next failure is visible.
+		if (info->access_violation_type == CoreAccess::Write &&
+		    info->access_violation_vaddr == 0 && IsReadableRange(info->exception_address, 10)) {
+			const auto* code = reinterpret_cast<const uint8_t*>(info->exception_address);
+			static constexpr uint8_t null_write[] = {0xc7, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00};
+			if (std::memcmp(code, null_write, sizeof(null_write)) == 0) {
+				std::printf("guest null-write crash stub at 0x%016" PRIx64 " skipped (triage)\n",
+				            info->exception_address);
+				std::fflush(stdout);
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+				static_cast<CONTEXT*>(info->native_context)->Rip += 10;
+#elif defined(__APPLE__)
+				static_cast<ucontext_t*>(info->native_context)->uc_mcontext->__ss.__rip += 10;
+#else
+				static_cast<ucontext_t*>(info->native_context)->uc_mcontext.gregs[REG_RIP] += 10;
+#endif
+				return true;
+			}
+		}
 		GpuAccess access;
 		switch (info->access_violation_type) {
 			case CoreAccess::Read: access = GpuAccess::Read; break;
