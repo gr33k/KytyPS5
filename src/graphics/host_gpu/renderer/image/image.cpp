@@ -660,12 +660,25 @@ Prospero::BufferFormat RenderTargetTransferFormat(uint32_t bytes_per_element) {
 
 } // namespace ImageOps
 
+// Some games declare more mip levels than the extent allows; Vulkan rejects
+// that (VUID-VkImageCreateInfo-mipLevels-00958) while the console tolerates it.
+static uint32_t ClampedLevelCount(const ImageInfo& info) {
+	uint64_t max_dim = std::max({info.extent.width, info.extent.height, info.extent.depth});
+	uint32_t max_levels = 1;
+	while (max_dim > 1) {
+		max_dim >>= 1;
+		++max_levels;
+	}
+	return std::clamp<uint32_t>(info.resources.levels, 1u, max_levels);
+}
+
 Image::Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageInfo& image_info)
     : info(image_info),
-      stencil_subresources {0, image_info.resources.levels, 0, image_info.resources.layers},
+      stencil_subresources {0, ClampedLevelCount(image_info), 0, image_info.resources.layers},
       m_graphics(graphics), m_scheduler(scheduler) {
 	KYTY_PROFILER_FUNCTION();
 	ImageOps::Validate(info);
+	info.resources.levels = ClampedLevelCount(info);
 	m_cpu_dirty =
 	    !info.data.Empty() && info.metadata.compression == VideoOutCompression::Uncompressed;
 	if (info.pixel_format == vk::Format::eUndefined) {
