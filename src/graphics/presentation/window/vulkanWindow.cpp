@@ -827,6 +827,19 @@ static VKAPI_ATTR vk::Bool32 VKAPI_CALL VulkanDebugMessengerCallback(
 	}
 
 	if (error) {
+#if defined(_WIN32)
+		void*      frames[24] = {};
+		const auto depth     = RtlCaptureStackBackTrace(0, 24, frames, nullptr);
+		const auto exe_base  = reinterpret_cast<uint64_t>(GetModuleHandleW(nullptr));
+		std::printf("validation error backtrace (exe base 0x%016llx):",
+		            static_cast<unsigned long long>(exe_base));
+		for (WORD i = 0; i < depth; i++) {
+			std::printf(" %llx", static_cast<unsigned long long>(
+			                        reinterpret_cast<uint64_t>(frames[i]) - exe_base));
+		}
+		std::printf("\n");
+		std::fflush(stdout);
+#endif
 		EXIT("[Vulkan][%s][%u]: %s\n", severity_str, static_cast<uint32_t>(message_types),
 		     callback_data->pMessage);
 	}

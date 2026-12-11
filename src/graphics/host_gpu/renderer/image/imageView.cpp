@@ -324,6 +324,13 @@ vk::ImageView Image::FindView(const ImageViewInfo& view_info) {
 	if (normalized.format == vk::Format::eR8Srgb || normalized.format == vk::Format::eR8G8Srgb) {
 		usage.usage &= ~vk::ImageUsageFlagBits::eColorAttachment;
 	}
+	// A compatible view format can lack features the image format has (e.g.
+	// E5B9G9R9 cannot be a color attachment on most drivers). Keep only the
+	// usages the view format supports.
+	if (!(m_graphics.GetFormatProperties(normalized.format).optimalTilingFeatures &
+	      vk::FormatFeatureFlagBits::eColorAttachment)) {
+		usage.usage &= ~vk::ImageUsageFlagBits::eColorAttachment;
+	}
 	vk::ImageViewMinLodCreateInfoEXT min_lod {};
 	if (normalized.min_lod != 0) {
 		min_lod.minLod = static_cast<float>(normalized.base_level) +
