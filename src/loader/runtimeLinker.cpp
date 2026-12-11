@@ -1294,6 +1294,25 @@ void RuntimeLinker::PatchGuestCode(uint64_t address, uint64_t size) {
 		}
 	}
 
+	// Null-write crash stub bypass (triage): `mov dword ptr [0], imm32; ret` is
+	// a deliberate crash used by fatal-error paths. Return instead so the caller
+	// continues and the next real failure becomes visible.
+	{
+		auto* start_ptr = reinterpret_cast<uint8_t*>(address);
+		auto* end_ptr   = start_ptr + size;
+		// c7 04 25 00 00 00 00 | imm32 | c3
+		static constexpr uint8_t null_write[] = {0xc7, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00};
+		for (auto* ptr = start_ptr; ptr + 11 <= end_ptr; ptr++) {
+			if (std::memcmp(ptr, null_write, sizeof(null_write)) != 0 || ptr[10] != 0xc3) {
+				continue;
+			}
+			LOGF("Patch null-write crash stub at addr: [%016" PRIx64 "]\n",
+			     reinterpret_cast<uint64_t>(ptr));
+			ptr[0] = 0xc3;
+			std::memset(ptr + 1, 0x90, 10);
+		}
+	}
+
 	// mov r64, qword ptr fs:[0] -> mov r64, qword ptr gs:[TcbGsOffset()]
 	const uint32_t offset  = TcbGsOffset();
 	auto*          end_ptr = reinterpret_cast<uint8_t*>(address + size);
