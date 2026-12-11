@@ -415,11 +415,12 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	const auto result = graphics.device.createGraphicsPipelines(driver_cache, 1, &pipeline_info,
 	                                                            nullptr, &pipeline.pipeline);
 	if (result != vk::Result::eSuccess) {
-		LOGF("Graphics pipeline creation failed: result=%s (%d), stages=%u, color=%u, depth=%s\n",
-		     std::string(magic_enum::enum_name(result)).c_str(), static_cast<int>(result),
-		     static_cast<unsigned>(shader_stage_count),
-		     static_cast<unsigned>(rendering.color_count),
-		     rendering.depth_format != vk::Format::eUndefined ? "yes" : "no");
+		std::printf("Graphics pipeline creation failed: result=%s (%d), stages=%u, color=%u, depth=%s\n",
+		            std::string(magic_enum::enum_name(result)).c_str(), static_cast<int>(result),
+		            static_cast<unsigned>(shader_stage_count),
+		            static_cast<unsigned>(rendering.color_count),
+		            rendering.depth_format != vk::Format::eUndefined ? "yes" : "no");
+		std::fflush(stdout);
 	}
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
 
