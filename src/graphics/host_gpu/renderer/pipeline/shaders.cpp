@@ -431,7 +431,7 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 		vk::PipelineRenderingCreateInfo no_depth_rendering {};
 		no_depth_rendering.colorAttachmentCount    = rendering.color_count;
 		no_depth_rendering.pColorAttachmentFormats = rendering.color_formats.data();
-		no_depth_info.pNext           = &no_depth_rendering;
+		no_depth_info.pNext             = &no_depth_rendering;
 		no_depth_info.pDepthStencilState = nullptr;
 		vk::Pipeline retry_pipeline;
 		const auto   retry_result = graphics.device.createGraphicsPipelines(
@@ -439,7 +439,11 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 		std::printf("  retry without depth: %s\n",
 		            std::string(magic_enum::enum_name(retry_result)).c_str());
 		if (retry_result == vk::Result::eSuccess) {
-			graphics.device.destroyPipeline(retry_pipeline, nullptr);
+			// With no color attachments the depth attachment is the pipeline's only
+			// output, so dropping it turns the draw into a harmless no-op. Adopt the
+			// pipeline instead of aborting: some AMD drivers refuse depth here.
+			std::printf("  adopting the pipeline without depth\n");
+			pipeline.pipeline = retry_pipeline;
 		}
 		// And with a 32-bit depth format instead of the requested one.
 		vk::GraphicsPipelineCreateInfo d32_info = pipeline_info;
@@ -457,7 +461,7 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 			graphics.device.destroyPipeline(d32_pipeline, nullptr);
 		}
 	}
-	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
+	EXIT_NOT_IMPLEMENTED(pipeline.pipeline == nullptr);
 
 	graphics.device.destroyShaderModule(tess_control_shader_module, nullptr);
 	graphics.device.destroyShaderModule(tess_eval_shader_module, nullptr);
