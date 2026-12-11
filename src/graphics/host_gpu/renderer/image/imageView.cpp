@@ -284,6 +284,18 @@ vk::ImageView Image::FindView(const ImageViewInfo& view_info) {
 	const bool slice_view =
 	    image.image_type == vk::ImageType::e3D && (normalized.type == vk::ImageViewType::e2D ||
 	                                               normalized.type == vk::ImageViewType::e2DArray);
+	// The console tolerates a view past the image's last mip level; Vulkan does
+	// not. Clamp the requested range instead of refusing the view.
+	if (image.mip_levels != 0 && normalized.base_level >= image.mip_levels) {
+		std::printf("image view clamped: mip %u+%u -> %u+1 (image has %u levels)\n",
+		            normalized.base_level, normalized.level_count, image.mip_levels - 1,
+		            image.mip_levels);
+		normalized.base_level  = image.mip_levels - 1;
+		normalized.level_count = 1;
+	} else if (image.mip_levels != 0 &&
+	           normalized.level_count > image.mip_levels - normalized.base_level) {
+		normalized.level_count = image.mip_levels - normalized.base_level;
+	}
 	const bool levels_valid = normalized.level_count != 0 &&
 	                          normalized.base_level < image.mip_levels &&
 	                          normalized.level_count <= image.mip_levels - normalized.base_level;
