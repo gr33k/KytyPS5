@@ -128,10 +128,14 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
 			subresource_states.resize(info.resources.levels * info.resources.layers, state);
 		}
 
-		const uint32_t base_level  = partial ? range->base_level : 0;
-		const uint32_t level_count = partial ? range->level_count : info.resources.levels;
-		const uint32_t base_layer  = partial ? range->base_layer : 0;
-		const uint32_t layer_count = partial ? range->layer_count : info.resources.layers;
+		const uint32_t base_level  = std::min(partial ? range->base_level : 0u,
+		                                      info.resources.levels - 1);
+		const uint32_t level_count = std::min(partial ? range->level_count : info.resources.levels,
+		                                      info.resources.levels - base_level);
+		const uint32_t base_layer  = std::min(partial ? range->base_layer : 0u,
+		                                      info.resources.layers - 1);
+		const uint32_t layer_count = std::min(partial ? range->layer_count : info.resources.layers,
+		                                      info.resources.layers - base_layer);
 		for (uint32_t level = base_level; level < base_level + level_count; level++) {
 			for (uint32_t layer = base_layer; layer < base_layer + layer_count; layer++) {
 				const auto index = level * info.resources.layers + layer;
