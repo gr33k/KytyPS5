@@ -377,7 +377,18 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::QueueSubmits);
 
 	if (result != vk::Result::eSuccess) {
-		DumpRecordedGpuWork(tick);
+		// Submits run in order, so the device may have been lost in an
+		// earlier packet: the timeline counter is the last completed tick.
+		m_master.Refresh();
+		const auto last_completed = m_master.KnownGpuTick();
+		const auto hung_tick      = last_completed == UINT64_MAX || last_completed + 1 >= tick
+		                                ? (tick >= 4 ? tick - 4 : 0)
+		                                : last_completed + 1;
+		std::printf("device lost: last completed tick=%llu, first incomplete tick=%llu\n",
+		            static_cast<unsigned long long>(last_completed),
+		            static_cast<unsigned long long>(hung_tick));
+		std::fflush(stdout);
+		DumpRecordedGpuWork(hung_tick);
 		EXIT("vkQueueSubmit failed: %s, tick=%" PRIu64 "\n", vk::to_string(result).c_str(), tick);
 	}
 
@@ -409,29 +420,40 @@ void RecordGpuWork(const std::string& label) {
 	}
 }
 
-void DumpRecordedGpuWork(uint64_t failed_tick) {
+void DumpRecordedGpuWork(uint64_t hung_tick) {
 	std::lock_guard lock(g_work_mutex);
-	std::printf("recent GPU work before failure (failed tick=%llu):\n",
-	            static_cast<unsigned long long>(failed_tick));
+	std::printf("GPU work of first incomplete tick=%llu:\n",
+	            static_cast<unsigned long long>(hung_tick));
 	// Labels for a tick's command buffer are recorded while it is built, i.e.
-	// before its "--- submit tick=N ---" marker. The wedged batch is normally
-	// the one whose tick a fence was waited on (failed_tick - 1), but it can
-	// be an earlier tick when the fence waits on a later tick that never
-	// signals because an earlier batch wedged. Dump a few ticks of context.
-	char want[64] = {};
-	std::snprintf(want, sizeof(want), "--- submit tick=%llu ---",
-	              static_cast<unsigned long long>(failed_tick >= 4 ? failed_tick - 4 : 0));
-	size_t begin = 0;
-	for (size_t i = g_recent_work.size(); i-- > 0;) {
-		if (g_recent_work[i] == want) {
-			begin = i;
+	// before its "--- submit tick=N ---" marker, so tick N's ops sit between
+	// the markers of N-1 and N.
+	const auto marker = [](uint64_t tick) {
+		char text[64] = {};
+		std::snprintf(text, sizeof(text), "--- submit tick=%llu ---",
+		              static_cast<unsigned long long>(tick));
+		return std::string(text);
+	};
+	const auto before = hung_tick > 1 ? marker(hung_tick - 1) : std::string();
+	const auto at     = marker(hung_tick);
+	size_t     begin  = 0;
+	size_t     end    = g_recent_work.size();
+	for (size_t i = 0; i < g_recent_work.size(); i++) {
+		if (!before.empty() && g_recent_work[i] == before) {
+			begin = i + 1;
 			break;
 		}
 	}
-	if (begin == 0 && g_recent_work.size() > 8192) {
-		begin = g_recent_work.size() - 8192;
-	}
 	for (size_t i = begin; i < g_recent_work.size(); i++) {
+		if (g_recent_work[i] == at) {
+			end = i + 1;
+			break;
+		}
+	}
+	if (begin >= end) {
+		begin = g_recent_work.size() > 8192 ? g_recent_work.size() - 8192 : 0;
+		end   = g_recent_work.size();
+	}
+	for (size_t i = begin; i < end; i++) {
 		std::printf("  %s\n", g_recent_work[i].c_str());
 	}
 	std::fflush(stdout);

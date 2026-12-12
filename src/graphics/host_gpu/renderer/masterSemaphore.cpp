@@ -31,6 +31,11 @@ void MasterSemaphore::Refresh() {
 	uint64_t   counter = 0;
 	const auto result  = m_graphics.device.getSemaphoreCounterValue(m_semaphore, &counter);
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
+	if (counter == UINT64_MAX) {
+		// A lost device sets timeline semaphores to their maximum value; keep
+		// the last real tick so a hang can still be attributed.
+		return;
+	}
 
 	auto known = m_gpu_tick.load(std::memory_order_acquire);
 	while (known < counter &&
