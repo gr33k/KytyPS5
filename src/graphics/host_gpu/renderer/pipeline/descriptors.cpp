@@ -114,7 +114,11 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
 	const auto& [address, size, id] = source;
 	if (address == 0 || size == 0) {
 		// Null descriptors read zero and drop writes, with or without shader bounds checks.
-		return {nullptr, 0, vk::WholeSize};
+		// AMD's driver faults on a null buffer bound in a dispatch even when no lane
+		// accesses it, so bind the shared 16-byte null buffer instead of nullptr. The
+		// shader-side size dword stays 0 (see RebindBuffers), so no access reaches it.
+		const auto& null_buffer = context.GetBufferCache().GetBuffer(NULL_BUFFER_ID);
+		return {null_buffer.Handle(), 0, null_buffer.Size()};
 	}
 	const auto& graphics  = context.GetGraphics();
 	const auto  alignment = graphics.StorageMinAlignment();

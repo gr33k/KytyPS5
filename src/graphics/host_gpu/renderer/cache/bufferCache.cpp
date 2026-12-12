@@ -81,6 +81,14 @@ void BufferCache::WriteDataBuffer(Buffer& buffer, uint64_t address, const void* 
 		dependency.pBufferMemoryBarriers    = &before;
 		command.pipelineBarrier2(dependency);
 		const vk::BufferCopy copy {offset, destination_offset, chunk};
+		{
+			char work[160] = {};
+			std::snprintf(work, sizeof(work), "staging upload src=%llu dst=%llu size=%llu",
+			              static_cast<unsigned long long>(copy.srcOffset),
+			              static_cast<unsigned long long>(copy.dstOffset),
+			              static_cast<unsigned long long>(copy.size));
+			RecordGpuWork(work);
+		}
 		command.copyBuffer(m_staging_buffer.Handle(), buffer.Handle(), 1, &copy);
 		auto after          = before;
 		after.srcStageMask  = vk::PipelineStageFlagBits2::eTransfer;
@@ -163,6 +171,24 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 		    m_memory_tracker.ValidateGpuDirtyPages(m_gpu_modified_ranges, address, bytes,
 		                                           "buffer download");
 		    m_gpu_modified_ranges.ForEachInRange(address, bytes, [&](uint64_t start, uint64_t end) {
+			    // GPU-modified ranges can extend past this buffer when guest ranges alias
+			    // several buffers; clamp to the buffer so copy offsets cannot underflow
+			    // or run past the allocation (an out-of-range copy wedges AMD's driver).
+			    const uint64_t buf_end = buffer_address + buffer.Size();
+			    if (start < buffer_address || end > buf_end) {
+				    std::printf("download range clamped: [0x%llX,0x%llX) to buffer "
+				                "[0x%llX,0x%llX)\n",
+				                static_cast<unsigned long long>(start),
+				                static_cast<unsigned long long>(end),
+				                static_cast<unsigned long long>(buffer_address),
+				                static_cast<unsigned long long>(buf_end));
+				    std::fflush(stdout);
+				    start = std::max(start, buffer_address);
+				    end   = std::min(end, buf_end);
+				    if (start >= end) {
+					    return;
+				    }
+			    }
 			    copies.emplace_back(start - buffer_address, total_size, end - start);
 			    // Start each packed range on its own 64-byte cache line.
 			    total_size += Common::AlignUp(end - start, 64);
@@ -179,6 +205,20 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 	for (auto& copy: copies) {
 		copy.dstOffset += download.offset;
 	}
+	if (std::getenv("KYTY_TRACE_DOWNLOAD") != nullptr) {
+		std::printf("download vaddr=0x%llX size=%llu base=0x%llX bufsize=%llu regions=%zu\n",
+		            static_cast<unsigned long long>(vaddr),
+		            static_cast<unsigned long long>(size),
+		            static_cast<unsigned long long>(buffer_address),
+		            static_cast<unsigned long long>(buffer.Size()), copies.size());
+		for (const auto& copy: copies) {
+			std::printf("  copy src=%llu dst=%llu size=%llu\n",
+			            static_cast<unsigned long long>(copy.srcOffset),
+			            static_cast<unsigned long long>(copy.dstOffset),
+			            static_cast<unsigned long long>(copy.size));
+		}
+		std::fflush(stdout);
+	}
 
 	auto& command = m_scheduler.Current();
 	command.EndRendering();
@@ -194,6 +234,12 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
 	                       vk::PipelineStageFlagBits::eTransfer, {}, 0, nullptr, 1, &before, 0,
 	                       nullptr);
+	{
+		char work[160] = {};
+		std::snprintf(work, sizeof(work), "buffer download regions=%zu total=%llu",
+		              copies.size(), static_cast<unsigned long long>(total_size));
+		RecordGpuWork(work);
+	}
 	native.copyBuffer(buffer.Handle(), download.buffer->Handle(),
 	                  static_cast<uint32_t>(copies.size()), copies.data());
 
@@ -471,6 +517,12 @@ void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
 	                       1, &before, 0, nullptr, 0, nullptr);
 	size_t first = 0;
 	for (const auto& upload: uploads) {
+		{
+			char work[160] = {};
+			std::snprintf(work, sizeof(work), "buffer upload regions=%llu",
+			              static_cast<unsigned long long>(upload.end - first));
+			RecordGpuWork(work);
+		}
 		native.copyBuffer(source.first->Handle(), upload.buffer->Handle(),
 		                  static_cast<uint32_t>(upload.end - first), copies.data() + first);
 		first = upload.end;
