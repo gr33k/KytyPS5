@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <optional>
@@ -52,7 +53,9 @@ vk::CommandBuffer CommandScheduler::CommandPool::Commit() {
 	const auto search   = [this, &gpu_tick](size_t begin, size_t end) -> std::optional<size_t> {
 		for (size_t index = begin; index < end; ++index) {
 			if (gpu_tick >= m_ticks[index]) {
-				m_ticks[index] = m_master.CurrentTick();
+				// The submit tick is assigned later, in Submit; until then the
+				// buffer must not be considered reusable.
+				m_ticks[index] = std::numeric_limits<uint64_t>::max();
 				return index;
 			}
 		}
@@ -70,11 +73,21 @@ vk::CommandBuffer CommandScheduler::CommandPool::Commit() {
 	}
 	if (!found) {
 		found           = Grow();
-		m_ticks[*found] = m_master.CurrentTick();
+		m_ticks[*found] = std::numeric_limits<uint64_t>::max();
 	}
 
 	m_hint = (*found + 1) % m_ticks.size();
 	return m_buffers[*found];
+}
+
+void CommandScheduler::CommandPool::AssignTick(vk::CommandBuffer buffer, uint64_t tick) {
+	for (size_t index = 0; index < m_buffers.size(); ++index) {
+		if (m_buffers[index] == buffer) {
+			m_ticks[index] = tick;
+			return;
+		}
+	}
+	EXIT("CommandPool::AssignTick: unknown command buffer\n");
 }
 
 bool CommandScheduler::InDeferredOperation() noexcept {
@@ -333,6 +346,7 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	{
 		Common::LockGuard lock(graphics.queue_mutex);
 		tick = m_master.NextTick();
+		m_command_pool.AssignTick(buffer, tick);
 		{
 			char marker[64] = {};
 			std::snprintf(marker, sizeof(marker), "--- submit tick=%llu ---",

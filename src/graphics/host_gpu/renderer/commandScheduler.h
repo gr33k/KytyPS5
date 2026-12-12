@@ -64,6 +64,9 @@ private:
 		KYTY_CLASS_NO_COPY(CommandPool);
 
 		vk::CommandBuffer Commit();
+	// A committed buffer is not reusable until its submit's tick completes;
+	// only Submit knows that tick.
+	void AssignTick(vk::CommandBuffer buffer, uint64_t tick);
 
 	private:
 		static constexpr size_t GrowStep = 4;

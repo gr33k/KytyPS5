@@ -245,6 +245,16 @@ MemoryResourceAccess PrepareStorageBufferResourceAccess(EmitterState& state,
 		buffer.pointer_type = TypePointer(state, spv::StorageClassStorageBuffer, buffer.type);
 	}
 	const bool non_uniform = array_index != 0u;
+	// The guest supplies this index; it selects a descriptor from a fixed-size
+	// array, and an out-of-range descriptor access is undefined behavior that
+	// can wedge the GPU. Clamp it to the bound descriptors.
+	if (non_uniform) {
+		const auto count = state.program.bindings.descriptor_counts[
+		    static_cast<size_t>(IR::DescriptorBindingKind::Buffers)];
+		if (count > 0) {
+			array_index = EmitUMin32(state, array_index, ConstantU32(state, count - 1));
+		}
+	}
 	const auto static_index = state.program.info.buffers.at(mem.resource).descriptor_index;
 	if (!non_uniform) array_index = ConstantU32(state, static_index);
 	MemoryResourceAccess access {.kind             = mem.kind,

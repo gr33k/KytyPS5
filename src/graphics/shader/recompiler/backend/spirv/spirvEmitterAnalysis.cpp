@@ -1,6 +1,7 @@
 #include "common/assert.h"
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
+#include "graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h"
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 
@@ -75,6 +76,15 @@ static uint32_t DescriptorElementPointer(EmitterState& state, uint32_t result_pt
 	if (variable_id == 0) {
 		ExitDescriptorBindingFailure(state, kind, resource, variable_name);
 	}
+	// The guest supplies this index; it selects a descriptor from a fixed-size
+	// array, and an out-of-range descriptor access is undefined behavior that
+	// can wedge the GPU. Clamp it to the bound descriptors.
+	uint32_t limit = state.program.bindings.descriptor_counts[static_cast<size_t>(kind)];
+	if (limit == 0) {
+		// Heap image arrays are declared at their full capacity, not counted.
+		limit = IR::ImageHeapCapacity;
+	}
+	array_index = EmitUMin32(state, array_index, ConstantU32(state, limit - 1));
 	const auto pointer = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpAccessChain, result_ptr_type, pointer, variable_id,
 	                          array_index);
