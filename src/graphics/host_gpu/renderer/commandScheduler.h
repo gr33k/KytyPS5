@@ -42,6 +42,11 @@ public:
 	[[nodiscard]] static bool InDeferredOperation() noexcept;
 
 	[[nodiscard]] bool Active() const noexcept { return m_command.m_registers != nullptr; }
+	[[nodiscard]] bool IsRendering() const noexcept { return m_command.m_rendering; }
+	// Submits the in-flight command buffer early when it has accumulated many
+	// recorded ops, so one guest mega-batch cannot exceed the driver TDR
+	// timeout as a single packet. No-op unless KYTY_FLUSH_EVERY_OPS is set.
+	void FlushIfBatchLong();
 	void                           CheckActive() const;
 	CommandBuffer&                 Current();
 	[[nodiscard]] uint64_t         CurrentTick() const noexcept { return m_master.CurrentTick(); }
@@ -103,7 +108,7 @@ private:
 // Recent GPU work ring, printed when a submit fails so a hang can be
 // attributed to the shader that was running.
 void RecordGpuWork(const std::string& label);
-void DumpRecordedGpuWork();
+void DumpRecordedGpuWork(uint64_t failed_tick);
 
 } // namespace Libs::Graphics
 

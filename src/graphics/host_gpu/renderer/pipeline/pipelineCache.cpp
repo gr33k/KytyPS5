@@ -28,12 +28,15 @@
 #include <cctype>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fmt/format.h>
 #include <limits>
 #include <ranges>
 #include <span>
 #include <spirv-tools/libspirv.hpp>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 #include <xxhash.h>
@@ -114,6 +117,244 @@ bool ReadShaderGuestMemory(void*, uint64_t address, std::span<uint32_t> values) 
 	// Image synchronization belongs to formatted buffer bindings, not these reads.
 	return !values.empty() &&
 	       Libs::LibKernel::Memory::TryReadBufferBacking(address, values.data(), values.size_bytes());
+}
+
+// Debug aid: with KYTY_SPIRV_LOOP_CAP=<n>, every structured loop gets an
+// iteration-counter phi and its exits are forced once the counter reaches n
+// (the exit condition is combined with counter >= n on whichever polarity
+// selects the merge block). A guest shader whose loop never terminates on
+// this host (bad counter/bound data) then finishes its dispatch instead of
+// wedging the GPU. No-op when the variable is unset.
+static bool ApplySpirvLoopCap(std::vector<uint32_t>& words, uint32_t cap) {
+	constexpr uint32_t kMagic = 0x07230203u;
+	if (words.size() < 5 || words[0] != kMagic) {
+		return false;
+	}
+	struct Instr {
+		size_t   off;
+		uint16_t op;
+		uint16_t wc;
+	};
+	std::vector<Instr> instrs;
+	for (size_t off = 5; off < words.size();) {
+		const uint32_t first = words[off];
+		const uint16_t wc    = static_cast<uint16_t>(first >> 16);
+		if (wc == 0 || off + wc > words.size()) {
+			return false;
+		}
+		instrs.push_back({off, static_cast<uint16_t>(first & 0xffffu), wc});
+		off += wc;
+	}
+	auto operand = [&](const Instr& in, size_t index) -> uint32_t {
+		return words[in.off + 1 + index];
+	};
+
+	uint32_t u32_type = 0, bool_type = 0;
+	size_t   first_function_off = std::numeric_limits<size_t>::max();
+	for (const auto& in: instrs) {
+		if (in.op == 54 && first_function_off == std::numeric_limits<size_t>::max()) {
+			first_function_off = in.off;
+		} else if (in.op == 21 && u32_type == 0 && in.wc >= 4 &&
+		           operand(in, 1) == 32 && operand(in, 2) == 0) { // OpTypeInt, 32-bit unsigned
+			u32_type = operand(in, 0);
+		} else if ((in.op == 176 || in.op == 167 || in.op == 168) && bool_type == 0 &&
+		           in.wc >= 4) { // OpULessThan / OpLogicalAnd / OpLogicalNot
+			bool_type = operand(in, 0);
+		}
+	}
+	if (u32_type == 0 || bool_type == 0 ||
+	    first_function_off == std::numeric_limits<size_t>::max()) {
+		return false;
+	}
+	uint32_t const0 = 0, const1 = 0, cap_const = 0;
+	for (const auto& in: instrs) {
+		if (in.op == 43 && in.wc == 4 && operand(in, 0) == u32_type) { // OpConstant
+			const uint32_t value = operand(in, 2);
+			const uint32_t id    = operand(in, 1);
+			if (value == 0 && const0 == 0) {
+				const0 = id;
+			} else if (value == 1 && const1 == 0) {
+				const1 = id;
+			} else if (value == cap && cap_const == 0) {
+				cap_const = id;
+			}
+		}
+	}
+	if (const0 == 0 || const1 == 0) {
+		return false;
+	}
+
+	struct Block {
+		uint32_t      id = 0;
+		size_t        label_off = 0;
+		uint32_t      merge = 0;
+		uint32_t      cont = 0;
+		bool          has_loop_merge = false;
+		const Instr*  term = nullptr;
+		const Instr*  merge_instr = nullptr;
+	};
+	std::unordered_map<uint32_t, Block> blocks;
+	std::vector<uint32_t>               block_order;
+	std::unordered_map<size_t, uint32_t> instr_block;
+	uint32_t                             current_id = 0;
+	for (const auto& in: instrs) {
+		if (in.op == 248) { // OpLabel
+			Block block {};
+			block.id        = operand(in, 0);
+			block.label_off = in.off;
+			blocks.emplace(block.id, block);
+			current_id = block.id;
+			block_order.push_back(block.id);
+		} else if (current_id != 0) {
+			Block& current = blocks[current_id];
+			instr_block[in.off] = current_id;
+			if (in.op == 246 && in.wc >= 3) { // OpLoopMerge
+				current.merge          = operand(in, 0);
+				current.cont           = operand(in, 1);
+				current.has_loop_merge = true;
+			}
+			if ((in.op == 246 || in.op == 247) && current.merge_instr == nullptr) {
+				// OpLoopMerge/OpSelectionMerge must stay immediately before the
+				// terminator, so insertions go before them, not before the branch.
+				current.merge_instr = &in;
+			}
+			if (in.op >= 249 && in.op <= 255) {
+				current.term = &in;
+			}
+		}
+	}
+	const auto insert_offset = [](const Block& block) -> size_t {
+		if (block.merge_instr != nullptr) {
+			return block.merge_instr->off;
+		}
+		return block.term != nullptr ? block.term->off : std::numeric_limits<size_t>::max();
+	};
+	std::unordered_map<uint32_t, std::unordered_set<uint32_t>> preds;
+	{
+		uint32_t current_id = 0;
+		for (const auto& in: instrs) {
+			if (in.op == 248) {
+				current_id = operand(in, 0);
+			} else if (in.op == 249 && in.wc >= 2) {
+				preds[operand(in, 0)].insert(current_id);
+			} else if (in.op == 250 && in.wc >= 4) {
+				preds[operand(in, 1)].insert(current_id);
+				preds[operand(in, 2)].insert(current_id);
+			} else if (in.op == 251 && in.wc >= 3) {
+				preds[operand(in, 1)].insert(current_id);
+				for (size_t k = 3; k < in.wc; k += 2) {
+					preds[operand(in, k)].insert(current_id);
+				}
+			}
+		}
+	}
+
+	struct Insertion {
+		size_t                 off;
+		size_t                 order;
+		std::vector<uint32_t>  words;
+	};
+	std::vector<Insertion>                 insertions;
+	std::vector<std::pair<size_t, uint32_t>> replacements;
+	uint32_t                                 next_id = words[3];
+	auto                                     alloc_id = [&] { return next_id++; };
+
+	if (cap_const == 0) {
+		cap_const = alloc_id();
+		insertions.push_back({first_function_off, insertions.size(),
+		                      {(4u << 16) | 43u, u32_type, cap_const, cap}});
+	}
+
+	int patched_exits = 0;
+	for (const uint32_t header_id: block_order) {
+		auto& header = blocks[header_id];
+		if (!header.has_loop_merge) {
+			continue;
+		}
+		const auto cont_it = blocks.find(header.cont);
+		if (cont_it == blocks.end() || cont_it->second.term == nullptr) {
+			continue;
+		}
+		const auto& header_preds = preds[header_id];
+		if (header_preds.find(header.cont) == header_preds.end()) {
+			continue; // continue block does not branch back directly; skip safely
+		}
+		std::vector<uint32_t> preheaders;
+		for (const uint32_t pred: header_preds) {
+			if (pred != header.cont &&
+			    std::find(preheaders.begin(), preheaders.end(), pred) == preheaders.end()) {
+				preheaders.push_back(pred);
+			}
+		}
+		if (preheaders.size() != 1) {
+			continue;
+		}
+		const uint32_t iter_phi  = alloc_id();
+		const uint32_t iter_next = alloc_id();
+		insertions.push_back({header.label_off + 2, insertions.size(),
+		                      {(7u << 16) | 245u, u32_type, iter_phi, const0, preheaders[0],
+		                       iter_next, header.cont}});
+		const size_t cont_insert_off = insert_offset(cont_it->second);
+		if (cont_insert_off == std::numeric_limits<size_t>::max()) {
+			continue;
+		}
+		insertions.push_back({cont_insert_off, insertions.size(),
+		                      {(5u << 16) | 128u, u32_type, iter_next, iter_phi, const1}});
+		for (const auto& in: instrs) {
+			if (in.op != 250 || in.wc < 4) { // OpBranchConditional
+				continue;
+			}
+			const uint32_t cond = operand(in, 0);
+			if (operand(in, 1) != header.merge && operand(in, 2) != header.merge) {
+				continue;
+			}
+			// Force the exit once the counter reaches the cap, respecting
+			// which branch target is the merge block: reaching the cap must
+			// produce the condition value that selects the merge target.
+			const bool     merge_is_true = operand(in, 1) == header.merge;
+			const uint32_t cmp           = alloc_id();
+			const uint32_t newcond       = alloc_id();
+			const auto     exit_block_it = instr_block.find(in.off);
+			if (exit_block_it == instr_block.end()) {
+				continue;
+			}
+			const size_t insert_off = insert_offset(blocks[exit_block_it->second]);
+			if (insert_off == std::numeric_limits<size_t>::max()) {
+				continue;
+			}
+			if (merge_is_true) {
+				insertions.push_back({insert_off, insertions.size(),
+				                      {(5u << 16) | 174u, bool_type, cmp, iter_phi, cap_const,
+				                       (5u << 16) | 166u, bool_type, newcond, cond, cmp}});
+			} else {
+				insertions.push_back({insert_off, insertions.size(),
+				                      {(5u << 16) | 176u, bool_type, cmp, iter_phi, cap_const,
+				                       (5u << 16) | 167u, bool_type, newcond, cond, cmp}});
+			}
+			replacements.emplace_back(in.off + 1, newcond);
+			patched_exits++;
+		}
+	}
+	if (patched_exits == 0) {
+		return false;
+	}
+	for (const auto& [off, value]: replacements) {
+		words[off] = value;
+	}
+	words[3] = next_id;
+	std::sort(insertions.begin(), insertions.end(), [](const Insertion& a, const Insertion& b) {
+		if (a.off != b.off) {
+			return a.off > b.off;
+		}
+		return a.order > b.order;
+	});
+	for (const auto& insertion: insertions) {
+		words.insert(words.begin() + static_cast<std::ptrdiff_t>(insertion.off),
+		             insertion.words.begin(), insertion.words.end());
+	}
+	std::printf("spirv loop cap: patched %d loop exits (cap=%u)\n", patched_exits, cap);
+	std::fflush(stdout);
+	return true;
 }
 
 void DumpShader(std::span<const uint32_t> words, const std::string& name) {
@@ -252,6 +493,15 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 	const auto id = XXH3_64bits(inputs.bytes.data(), inputs.bytes.size());
 
 	const auto* stage = ShaderRecompiler::StageName(key.stage);
+	if (const char* env = std::getenv("KYTY_SPIRV_LOOP_CAP"); env != nullptr) {
+		const uint32_t cap = static_cast<uint32_t>(std::strtoul(env, nullptr, 10));
+		if (cap > 0 && ApplySpirvLoopCap(result.spirv, cap)) {
+			std::printf("loopcap applied module=0x%llX hash=0x%llX stage=%s\n",
+			            static_cast<unsigned long long>(id),
+			            static_cast<unsigned long long>(key.hash), stage);
+			std::fflush(stdout);
+		}
+	}
 	DumpShader(result.spirv, fmt::format("{}_{:016x}_{:016x}.spv", stage, key.hash, id));
 	ValidateShaderSpirv(stage, key.hash, result.spirv, profile.maintenance8);
 	auto& module = program.modules.emplace_back(ShaderModule {

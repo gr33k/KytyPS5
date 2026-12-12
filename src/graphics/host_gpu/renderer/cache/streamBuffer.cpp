@@ -234,6 +234,14 @@ void Buffer::CopyFrom(CommandBuffer& command, const Buffer& source, uint64_t sou
 	                       vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlagBits::eByRegion,
 	                       0, nullptr, 2, before, 0, nullptr);
 	const vk::BufferCopy copy {source_offset, destination_offset, size};
+	{
+		char work[160] = {};
+		std::snprintf(work, sizeof(work), "stream copy src=%llu dst=%llu size=%llu",
+		              static_cast<unsigned long long>(copy.srcOffset),
+		              static_cast<unsigned long long>(copy.dstOffset),
+		              static_cast<unsigned long long>(copy.size));
+		RecordGpuWork(work);
+	}
 	native.copyBuffer(source.Handle(), Handle(), 1, &copy);
 	const vk::BufferMemoryBarrier after[] = {
 	    source.Barrier(source_offset, size, vk::AccessFlagBits::eTransferRead, MEMORY_ACCESS),

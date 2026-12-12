@@ -1730,6 +1730,14 @@ void TextureCache::ClearImage(CommandBuffer& command, ImageId id, vk::Format for
 		native_range.baseArrayLayer = 0;
 		native_range.layerCount     = 1;
 	}
+	{
+		char work[160] = {};
+		std::snprintf(work, sizeof(work), "texture clear aspect=%u level=%u layer=%u layers=%u",
+		              static_cast<unsigned>(native_range.aspectMask),
+		              native_range.baseMipLevel, native_range.baseArrayLayer,
+		              native_range.layerCount);
+		RecordGpuWork(work);
+	}
 	if (range.aspectMask == vk::ImageAspectFlagBits::eColor) {
 		command.Handle().clearColorImage(image.backing.image, vk::ImageLayout::eTransferDstOptimal,
 		                                 &clear.color, 1, &native_range);

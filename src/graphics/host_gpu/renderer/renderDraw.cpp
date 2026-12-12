@@ -15,6 +15,7 @@
 #include "graphics/guest_gpu/tile.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
+#include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
@@ -1044,6 +1045,16 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
                                          const DrawIndexBufferSource& index_source) {
 	auto&      ucfg                     = buffer.GetUserConfig();
 	const bool primitive_restart_enable = state.primitive_restart_enable;
+	{
+		char work[192] = {};
+		std::snprintf(work, sizeof(work), "draw vs=0x%llX ps=0x%llX indices=%u instances=%u",
+		              static_cast<unsigned long long>(state.vertex_info[0].stage.module->id),
+		              state.ps_active ? static_cast<unsigned long long>(
+		                                    state.ps_input_info.stage.module->id)
+		                              : 0ull,
+		              draw.index_count, draw.instance_count);
+		RecordGpuWork(work);
+	}
 	if (CopyDepthToColor(buffer, draw, emit, state)) {
 		return;
 	}

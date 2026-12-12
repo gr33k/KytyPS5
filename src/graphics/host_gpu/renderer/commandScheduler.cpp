@@ -5,7 +5,9 @@
 #include "graphics/host_gpu/graphicContext.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <mutex>
 #include <string>
@@ -14,6 +16,7 @@
 namespace Libs::Graphics {
 
 static thread_local CommandScheduler* g_deferred_callback_scheduler = nullptr;
+static std::atomic<uint64_t>          g_ops_since_submit {0};
 
 CommandScheduler::CommandPool::CommandPool(GraphicContext& graphics, MasterSemaphore& master)
     : m_graphics(graphics), m_master(master) {
@@ -148,6 +151,20 @@ void CommandScheduler::Flush() {
 void CommandScheduler::Flush(SubmitInfo& submit) {
 	Submit(submit);
 	BeginNext();
+}
+
+void CommandScheduler::FlushIfBatchLong() {
+	static const uint64_t threshold = [] {
+		const char* env = std::getenv("KYTY_FLUSH_EVERY_OPS");
+		return env != nullptr ? std::strtoull(env, nullptr, 10) : uint64_t {0};
+	}();
+	if (threshold == 0 || !Active() || m_command.IsInvalid() || IsRendering()) {
+		return;
+	}
+	if (g_ops_since_submit.load(std::memory_order_relaxed) < threshold) {
+		return;
+	}
+	Flush();
 }
 
 void CommandScheduler::Finish() {
@@ -316,6 +333,13 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	{
 		Common::LockGuard lock(graphics.queue_mutex);
 		tick = m_master.NextTick();
+		{
+			char marker[64] = {};
+			std::snprintf(marker, sizeof(marker), "--- submit tick=%llu ---",
+			              static_cast<unsigned long long>(tick));
+			RecordGpuWork(marker);
+			g_ops_since_submit.store(0, std::memory_order_relaxed);
+		}
 		submit.AddSignal(m_master.Handle(), tick);
 
 		vk::TimelineSemaphoreSubmitInfo timeline_info {};
@@ -339,7 +363,7 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::QueueSubmits);
 
 	if (result != vk::Result::eSuccess) {
-		DumpRecordedGpuWork();
+		DumpRecordedGpuWork(tick);
 		EXIT("vkQueueSubmit failed: %s, tick=%" PRIu64 "\n", vk::to_string(result).c_str(), tick);
 	}
 
@@ -357,12 +381,13 @@ void CommandScheduler::BeginNext() {
 // the shader that was running.
 // ---------------------------------------------------------------------------
 namespace {
-constexpr size_t kRecordedWorkLimit = 32;
+constexpr size_t kRecordedWorkLimit = 65536;
 std::mutex       g_work_mutex;
 std::deque<std::string> g_recent_work;
 } // namespace
 
 void RecordGpuWork(const std::string& label) {
+	g_ops_since_submit.fetch_add(1, std::memory_order_relaxed);
 	std::lock_guard lock(g_work_mutex);
 	g_recent_work.push_back(label);
 	if (g_recent_work.size() > kRecordedWorkLimit) {
@@ -370,11 +395,30 @@ void RecordGpuWork(const std::string& label) {
 	}
 }
 
-void DumpRecordedGpuWork() {
+void DumpRecordedGpuWork(uint64_t failed_tick) {
 	std::lock_guard lock(g_work_mutex);
-	std::printf("recent GPU work before failure:\n");
-	for (const auto& label: g_recent_work) {
-		std::printf("  %s\n", label.c_str());
+	std::printf("recent GPU work before failure (failed tick=%llu):\n",
+	            static_cast<unsigned long long>(failed_tick));
+	// Labels for a tick's command buffer are recorded while it is built, i.e.
+	// before its "--- submit tick=N ---" marker. The wedged batch is normally
+	// the one whose tick a fence was waited on (failed_tick - 1), but it can
+	// be an earlier tick when the fence waits on a later tick that never
+	// signals because an earlier batch wedged. Dump a few ticks of context.
+	char want[64] = {};
+	std::snprintf(want, sizeof(want), "--- submit tick=%llu ---",
+	              static_cast<unsigned long long>(failed_tick >= 4 ? failed_tick - 4 : 0));
+	size_t begin = 0;
+	for (size_t i = g_recent_work.size(); i-- > 0;) {
+		if (g_recent_work[i] == want) {
+			begin = i;
+			break;
+		}
+	}
+	if (begin == 0 && g_recent_work.size() > 8192) {
+		begin = g_recent_work.size() - 8192;
+	}
+	for (size_t i = begin; i < g_recent_work.size(); i++) {
+		std::printf("  %s\n", g_recent_work[i].c_str());
 	}
 	std::fflush(stdout);
 	g_recent_work.clear();

@@ -29,7 +29,9 @@
 #include "libs/errno.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -50,6 +52,27 @@ static bool FillSourcesDisjoint(std::span<const ShaderRecompiler::IR::Descriptor
 		if (source.Base48() < destination.End() && destination.address < source.Base48() + bytes)
 			return false;
 	}
+	return true;
+}
+
+// Debug bisect: KYTY_SKIP_SHADER=<hex id>[,<hex id>] skips dispatches of those
+// compute shaders entirely, to attribute a GPU hang to one shader.
+static bool ShaderSkippedForDebug(uint64_t shader_id) {
+	const char* skip = std::getenv("KYTY_SKIP_SHADER");
+	if (skip == nullptr) {
+		return false;
+	}
+	char own[32] = {};
+	std::snprintf(own, sizeof(own), "%llX", static_cast<unsigned long long>(shader_id));
+	std::string list(skip);
+	for (auto& ch: list) {
+		ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+	}
+	if (list.find(own) == std::string::npos) {
+		return false;
+	}
+	std::printf("skipping compute shader 0x%s (KYTY_SKIP_SHADER)\n", own);
+	std::fflush(stdout);
 	return true;
 }
 
@@ -295,6 +318,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
                                     uint32_t thread_group_y, uint32_t thread_group_z, uint32_t mode,
                                     bool async_compute) {
 	m_context.GetCommandScheduler().PopPendingOperations();
+	m_context.GetCommandScheduler().FlushIfBatchLong();
 	auto& sh_ctx = buffer.GetShaders();
 
 	if (thread_group_x == 0 || thread_group_y == 0 || thread_group_z == 0) {
@@ -423,6 +447,64 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		              thread_group_x, thread_group_y, thread_group_z);
 		RecordGpuWork(work);
 	}
+	if (const char* trace = std::getenv("KYTY_TRACE_SHADER"); trace != nullptr) {
+		const uint64_t want = std::strtoull(trace, nullptr, 16);
+		if (want == input_info.stage.module->id && input_info.stage.resources != nullptr) {
+			std::printf("trace dispatch shader=0x%llX groups=%ux%ux%u wave=%u hostsub=%u buffers=%zu\n",
+			            static_cast<unsigned long long>(input_info.stage.module->id),
+			            thread_group_x, thread_group_y, thread_group_z, input_info.wave_size,
+			            m_context.GetGraphics().subgroup_size,
+			            input_info.stage.resources->buffers.size());
+			for (size_t i = 0; i < input_info.stage.resources->buffers.size(); i++) {
+				const auto desc = DecodeNativeDescriptor<ShaderBufferResource>(
+				    input_info.stage.resources->buffers[i]);
+				std::printf("  buf[%zu] base=0x%llX size=%llu\n", i,
+				            static_cast<unsigned long long>(desc.Base48()),
+				            static_cast<unsigned long long>(desc.GetSize()));
+			}
+			for (size_t i = 0; i < bindings.buffer_sources.size(); i++) {
+				const auto& src = bindings.buffer_sources[i];
+				std::printf("  src[%zu] addr=0x%llX size=%llu\n", i,
+				            static_cast<unsigned long long>(src.address),
+				            static_cast<unsigned long long>(src.size));
+			}
+			for (size_t i = 0; i < bindings.buffers.size(); i++) {
+				const auto& info = bindings.buffers[i];
+				std::printf("  host[%zu] buffer=%p offset=%llu range=%llu\n", i,
+				            static_cast<void*>(info.buffer),
+				            static_cast<unsigned long long>(info.offset),
+				            static_cast<unsigned long long>(info.range));
+			}
+			std::printf("  push dwords:");
+			for (size_t i = 0; i < bindings.shader_data.size() && i < 16; i++) {
+				std::printf(" [%zu]=0x%x", i, bindings.shader_data[i]);
+			}
+			std::printf("\n");
+			std::fflush(stdout);
+		}
+	}
+	if (ShaderSkippedForDebug(input_info.stage.module->id)) {
+		ResetBindings();
+		return;
+	}
+	// Bisect aid: skip oversized dispatches of one shader only.
+	if (const char* big = std::getenv("KYTY_SKIP_BIG_GROUPS"); big != nullptr) {
+		const uint32_t min_groups = static_cast<uint32_t>(std::strtoul(big, nullptr, 10));
+		const char*    id_env     = std::getenv("KYTY_SKIP_BIG_SHADER");
+		if (id_env == nullptr) {
+			id_env = std::getenv("KYTY_TRACE_SHADER");
+		}
+		const uint64_t want = id_env != nullptr ? std::strtoull(id_env, nullptr, 16) : 0;
+		if (min_groups > 0 && want == input_info.stage.module->id &&
+		    thread_group_x >= min_groups) {
+			std::printf("skipping big dispatch shader=0x%llX groups=%u (KYTY_SKIP_BIG_GROUPS)\n",
+			            static_cast<unsigned long long>(input_info.stage.module->id),
+			            thread_group_x);
+			std::fflush(stdout);
+			ResetBindings();
+			return;
+		}
+	}
 
 	const auto vk_buffer = buffer.Handle();
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
@@ -528,6 +610,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	EXIT_IF(args_addr == 0 || (args_addr & 3u) != 0 ||
 	        (mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0);
 	m_context.GetCommandScheduler().PopPendingOperations();
+	m_context.GetCommandScheduler().FlushIfBatchLong();
 	Common::LockGuard lock(m_context.GetMutex());
 	vk::DispatchIndirectCommand args {};
 	if (!m_context.GetBufferCache().HasGpuDirtyBytes(args_addr, sizeof(args)) &&
@@ -556,6 +639,17 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	CacheDmaBases(m_context, input_info.stage);
 	FindBuffers(std::span {&descriptor_stage, 1u});
 	const auto& program = input_info.stage.module->info;
+	{
+		char work[160] = {};
+		std::snprintf(work, sizeof(work), "compute shader=0x%llX indirect args=0x%llX",
+		              static_cast<unsigned long long>(input_info.stage.module->id),
+		              static_cast<unsigned long long>(args_addr));
+		RecordGpuWork(work);
+	}
+	if (ShaderSkippedForDebug(input_info.stage.module->id)) {
+		ResetBindings();
+		return;
+	}
 	if (program.info.uses_dma) {
 		m_context.PrepareBda();
 	}

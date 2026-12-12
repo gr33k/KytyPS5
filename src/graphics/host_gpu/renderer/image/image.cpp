@@ -262,6 +262,13 @@ void Image::Upload(std::span<const vk::BufferImageCopy> copies, vk::Buffer buffe
 	dependency.pImageMemoryBarriers     = image_barriers.data();
 	auto command                        = m_scheduler.Current().Handle();
 	command.pipelineBarrier2(dependency);
+	{
+		char work[160] = {};
+		std::snprintf(work, sizeof(work), "image upload regions=%zu offset=%llu size=%llu",
+		              copies.size(), static_cast<unsigned long long>(offset),
+		              static_cast<unsigned long long>(size));
+		RecordGpuWork(work);
+	}
 	command.copyBufferToImage(buffer, backing.image, vk::ImageLayout::eTransferDstOptimal,
 	                          static_cast<uint32_t>(copies.size()), copies.data());
 	buffer_barrier.srcStageMask  = vk::PipelineStageFlagBits2::eTransfer;
@@ -300,6 +307,13 @@ void Image::Download(std::span<const vk::BufferImageCopy> copies, vk::Buffer buf
 	dependency.pImageMemoryBarriers     = image_barriers.data();
 	auto command                        = m_scheduler.Current().Handle();
 	command.pipelineBarrier2(dependency);
+	{
+		char work[160] = {};
+		std::snprintf(work, sizeof(work), "image download regions=%zu offset=%llu size=%llu",
+		              copies.size(), static_cast<unsigned long long>(offset),
+		              static_cast<unsigned long long>(size));
+		RecordGpuWork(work);
+	}
 	command.copyImageToBuffer(backing.image, vk::ImageLayout::eTransferSrcOptimal, buffer,
 	                          static_cast<uint32_t>(copies.size()), copies.data());
 	buffer_barrier.srcStageMask  = vk::PipelineStageFlagBits2::eCopy;
@@ -380,6 +394,12 @@ void Image::CopyImage(Image& source) {
 	source.Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead, {},
 	               command);
 	Transit(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite, {}, command);
+	{
+		char work[160] = {};
+		std::snprintf(work, sizeof(work), "image copyImage regions=%u",
+		              static_cast<unsigned>(levels));
+		RecordGpuWork(work);
+	}
 	command.copyImage(source.backing.image, vk::ImageLayout::eTransferSrcOptimal, backing.image,
 	                  vk::ImageLayout::eTransferDstOptimal, levels, copies.data());
 }
@@ -420,6 +440,13 @@ void Image::Resolve(Image& source, const ImageSubresourceRange& source_range,
 	               resolved_source_range, command);
 	Transit(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite,
 	        resolved_destination_range, command);
+	{
+		char work[160] = {};
+		std::snprintf(work, sizeof(work), "image resolve/copy extent=%ux%ux%u copy=%u",
+		              resolve_extent.width, resolve_extent.height, resolve_extent.depth,
+		              copy ? 1u : 0u);
+		RecordGpuWork(work);
+	}
 	if (copy) {
 		vk::ImageCopy region {};
 		region.srcSubresource = {vk::ImageAspectFlagBits::eColor, resolved_source_range.base_level,
@@ -524,6 +551,14 @@ void Image::CopyImageWithBuffer(Image& source, Buffer& buffer, TileManager& tile
 				barrier.srcAccessMask = vk::AccessFlagBits2::eTransferRead;
 				barrier.dstAccessMask = vk::AccessFlagBits2::eTransferWrite;
 				command.pipelineBarrier2(dependency);
+				{
+					char work[160] = {};
+					std::snprintf(work, sizeof(work),
+					              "image transform copyToBuffer size=%llu extent=%ux%u",
+					              static_cast<unsigned long long>(copy_size), source_copy.imageExtent.width,
+					              source_copy.imageExtent.height);
+					RecordGpuWork(work);
+				}
 				command.copyImageToBuffer(source.backing.image,
 				                          vk::ImageLayout::eTransferSrcOptimal, buffer.Handle(),
 				                          source_copy);
@@ -539,6 +574,15 @@ void Image::CopyImageWithBuffer(Image& source, Buffer& buffer, TileManager& tile
 					barrier.srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
 					barrier.dstAccessMask = vk::AccessFlagBits2::eTransferRead;
 					command.pipelineBarrier2(dependency);
+				}
+				{
+					char work[160] = {};
+					std::snprintf(work, sizeof(work),
+					              "image transform copyToImage size=%llu extent=%ux%u",
+					              static_cast<unsigned long long>(copy_size),
+					              destination_copy.imageExtent.width,
+					              destination_copy.imageExtent.height);
+					RecordGpuWork(work);
 				}
 				command.copyBufferToImage(buffer.Handle(), backing.image,
 				                          vk::ImageLayout::eTransferDstOptimal, destination_copy);
@@ -574,6 +618,12 @@ void Image::CopyMip(Image& source, uint32_t mip, uint32_t layer) {
 	Transit(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite, {}, command);
 	source.Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead, {},
 	               command);
+	{
+		char work[160] = {};
+		std::snprintf(work, sizeof(work), "image copyMip count=%u extent=%ux%ux%u mip=%u layer=%u",
+		              copy_count, width, height, depth, mip, layer);
+		RecordGpuWork(work);
+	}
 	command.copyImage(source.backing.image, vk::ImageLayout::eTransferSrcOptimal, backing.image,
 	                  vk::ImageLayout::eTransferDstOptimal, copy_count, copies.data());
 }
