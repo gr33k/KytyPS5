@@ -280,6 +280,7 @@ private:
 	std::vector<WriteBack>                            m_write_backs;
 	std::map<uint64_t, MetaDataInfo>                  m_surface_metas;
 	uint64_t                                          m_total_used_memory  = 0;
+	uint64_t                                          m_accounted_memory   = 0;
 	uint64_t                                          m_trigger_gc_memory  = 0;
 	uint64_t                                          m_pressure_gc_memory = 1536ull * 1024 * 1024;
 	uint64_t m_critical_gc_memory      = 3ull * 1024 * 1024 * 1024;
@@ -287,6 +288,11 @@ private:
 	bool     m_readback_linear_images  = false;
 	bool     m_readback_tiled_images   = false;
 	bool     m_readback_storage_images = false;
+
+public:
+	[[nodiscard]] uint64_t UsedMemory() const noexcept { return m_accounted_memory; }
+
+private:
 
 	friend struct TextureCacheTestAccess;
 	friend class BufferCache;

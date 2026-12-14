@@ -143,12 +143,11 @@ TextureCache::TextureCache(GraphicContext& graphics, CommandScheduler& scheduler
 		constexpr int64_t GiB = 1024ll * 1024 * 1024;
 		const auto        budget =
 		    static_cast<int64_t>(std::min<uint64_t>(m_graphics.GetTotalMemoryBudget(), INT64_MAX));
-		const auto threshold = std::min<int64_t>(budget, 8 * GiB);
-		m_pressure_gc_memory = static_cast<uint64_t>(
-		    std::max<int64_t>(std::min(budget - 6 * threshold / 10, budget - GiB), GiB + GiB / 2));
-		m_critical_gc_memory = static_cast<uint64_t>(
-		    std::max<int64_t>(std::min(budget - 2 * threshold / 10, budget - GiB / 2), 3 * GiB));
-		m_trigger_gc_memory = static_cast<uint64_t>(std::max<int64_t>((budget - threshold) / 2, 0));
+		// Keep well clear of the driver's own (non-VMA) allocations: shader code,
+		// command buffers and descriptor pools all live in the same heaps.
+		m_pressure_gc_memory = static_cast<uint64_t>(budget * 55 / 100);
+		m_critical_gc_memory = static_cast<uint64_t>(budget * 70 / 100);
+		m_trigger_gc_memory  = static_cast<uint64_t>(budget * 35 / 100);
 	}
 }
 
@@ -238,6 +237,7 @@ void TextureCache::RegisterImage(ImageId id) {
 	image.lru_id     = m_lru_cache.Insert(id, m_gc_tick);
 	m_resolve_cache.Invalidate();
 	m_total_used_memory += image.AccountedSize();
+	m_accounted_memory += image.AccountedSize();
 }
 
 void TextureCache::UnregisterImage(ImageId id) {
@@ -258,6 +258,7 @@ void TextureCache::UnregisterImage(ImageId id) {
 	});
 	m_lru_cache.Free(image.lru_id);
 	m_total_used_memory -= image.AccountedSize();
+	m_accounted_memory -= image.AccountedSize();
 	image.registered = false;
 	m_resolve_cache.Invalidate();
 }
@@ -2157,14 +2158,14 @@ void TextureCache::RunGarbageCollector() {
 	const auto collect = [&](bool allow_aggressive) {
 		bool     pressured  = m_total_used_memory >= m_pressure_gc_memory;
 		bool     aggressive = allow_aggressive && m_total_used_memory >= m_critical_gc_memory;
-		uint64_t age        = 16;
-		size_t   deletions  = 10;
+		uint64_t age        = 8;
+		size_t   deletions  = 64;
 		if (aggressive) {
-			age       = 160;
-			deletions = 40;
+			age       = 8;
+			deletions = 1024;
 		} else if (pressured) {
-			age       = 80;
-			deletions = 20;
+			age       = 16;
+			deletions = 512;
 		}
 		age = std::min(age, tick);
 		std::vector<ImageId> candidates;

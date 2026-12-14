@@ -153,6 +153,24 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 	VmaAllocationCreateInfo alloc_info {};
 	alloc_info.flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
 	alloc_info.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+	// The PS5 has one 16 GB pool; a discrete GPU has far less VRAM, and GTA6
+	// loads several GB of textures. Once VRAM is nearly exhausted, put new
+	// images in host-visible memory instead of wedging the driver.
+	{
+		VmaBudget budgets[VK_MAX_MEMORY_HEAPS] {};
+		vmaGetHeapBudgets(allocator, budgets);
+		const auto& heap = budgets[0];
+		if (heap.budget != 0 && heap.usage >= (1ull << 30)) {
+			alloc_info.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+			static std::atomic_uint log_count {0};
+			if (log_count.fetch_add(1, std::memory_order_relaxed) < 16) {
+				std::printf("Image: VRAM pressure (%llu/%llu), allocating host-visible\n",
+				     static_cast<unsigned long long>(heap.usage),
+				     static_cast<unsigned long long>(heap.budget));
+				std::fflush(stdout);
+			}
+		}
+	}
 
 	vk::Image::CType native_image = VK_NULL_HANDLE;
 	const auto        result       = static_cast<vk::Result>(
@@ -162,6 +180,20 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 	if (result != vk::Result::eSuccess) {
 		LogMemoryBudget();
 		return false;
+	}
+	{
+		const auto bytes = static_cast<uint64_t>(image_info.extent.width) *
+		                   std::max<uint32_t>(image_info.extent.height, 1u) *
+		                   std::max<uint32_t>(image_info.extent.depth, 1u) *
+		                   std::max<uint32_t>(image_info.arrayLayers, 1u) *
+		                   std::max<uint32_t>(image_info.mipLevels, 1u);
+		if (bytes >= (64ull << 20)) {
+			LOGF("Image: large allocation extent=%ux%ux%u layers=%u levels=%u format=%u\n",
+			     image_info.extent.width, image_info.extent.height, image_info.extent.depth,
+			     image_info.arrayLayers, image_info.mipLevels,
+			     static_cast<uint32_t>(image_info.format));
+			std::fflush(stdout);
+		}
 	}
 
 	image.format     = image_info.format;

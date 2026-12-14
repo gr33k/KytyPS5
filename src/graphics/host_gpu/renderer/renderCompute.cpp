@@ -475,6 +475,16 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 				            static_cast<unsigned long long>(info.offset),
 				            static_cast<unsigned long long>(info.range));
 			}
+			for (size_t i = 0; i < bindings.images.size(); i++) {
+				const auto& image = bindings.images[i];
+				std::printf("  img[%zu] view=%p layout=%d\n", i,
+				            static_cast<void*>(image.image_view),
+				            static_cast<int>(image.layout));
+			}
+			for (size_t i = 0; i < bindings.samplers.size(); i++) {
+				std::printf("  smp[%zu] sampler=%p\n", i,
+				            static_cast<void*>(bindings.samplers[i]));
+			}
 			std::printf("  push dwords:");
 			for (size_t i = 0; i < bindings.shader_data.size() && i < 16; i++) {
 				std::printf(" [%zu]=0x%x", i, bindings.shader_data[i]);

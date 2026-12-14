@@ -3,6 +3,7 @@
 #include "common/assert.h"
 #include "common/debugCounters.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/renderContext.h"
 
 #include <algorithm>
 #include <atomic>
@@ -376,6 +377,18 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::QueueSubmits);
 
+	if ((tick % 5000) == 0 && m_graphics.allocator != nullptr) {
+		VmaBudget budgets[VK_MAX_MEMORY_HEAPS] {};
+		vmaGetHeapBudgets(m_graphics.allocator, budgets);
+		std::printf("VRAM at tick %llu: heap0 usage=%llu budget=%llu buffers=%llu textures=%llu\n",
+		            static_cast<unsigned long long>(tick),
+		            static_cast<unsigned long long>(budgets[0].usage),
+		            static_cast<unsigned long long>(budgets[0].budget),
+		            static_cast<unsigned long long>(m_context.GetBufferCache().UsedMemory()),
+		            static_cast<unsigned long long>(m_context.GetTextureCache().UsedMemory()));
+		std::fflush(stdout);
+	}
+
 	if (result != vk::Result::eSuccess) {
 		// Submits run in order, so the device may have been lost in an
 		// earlier packet: the timeline counter is the last completed tick.
@@ -384,9 +397,55 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 		const auto hung_tick      = last_completed == UINT64_MAX || last_completed + 1 >= tick
 		                                ? (tick >= 4 ? tick - 4 : 0)
 		                                : last_completed + 1;
-		std::printf("device lost: last completed tick=%llu, first incomplete tick=%llu\n",
+		std::printf("device lost: last completed tick=%llu, first incomplete tick=%llu "
+		            "buffers=%llu textures=%llu\n",
 		            static_cast<unsigned long long>(last_completed),
-		            static_cast<unsigned long long>(hung_tick));
+		            static_cast<unsigned long long>(hung_tick),
+		            static_cast<unsigned long long>(m_context.GetBufferCache().UsedMemory()),
+		            static_cast<unsigned long long>(m_context.GetTextureCache().UsedMemory()));
+		MEMORYSTATUSEX memory_status {};
+		memory_status.dwLength = sizeof(memory_status);
+		if (GlobalMemoryStatusEx(&memory_status)) {
+			std::printf("  system memory: load=%lu%% availPhys=%lluMB totalPhys=%lluMB "
+			            "commit=%lluMB limit=%lluMB\n",
+			            memory_status.dwMemoryLoad,
+			            static_cast<unsigned long long>(memory_status.ullAvailPhys >> 20),
+			            static_cast<unsigned long long>(memory_status.ullTotalPhys >> 20),
+			            static_cast<unsigned long long>(
+			                (memory_status.ullTotalPageFile - memory_status.ullAvailPageFile) >> 20),
+			            static_cast<unsigned long long>(memory_status.ullTotalPageFile >> 20));
+		}
+		if (m_graphics.allocator != nullptr) {
+			VmaBudget budgets[VK_MAX_MEMORY_HEAPS] {};
+			vmaGetHeapBudgets(m_graphics.allocator, budgets);
+			for (uint32_t heap = 0; heap < VK_MAX_MEMORY_HEAPS; ++heap) {
+				if (budgets[heap].budget == 0) {
+					continue;
+				}
+				std::printf("  VRAM heap %u: usage=%llu budget=%llu\n", heap,
+				            static_cast<unsigned long long>(budgets[heap].usage),
+				            static_cast<unsigned long long>(budgets[heap].budget));
+			}
+			VmaTotalStatistics stats {};
+			vmaCalculateStatistics(m_graphics.allocator, &stats);
+			const VkPhysicalDeviceMemoryProperties* props = nullptr;
+			vmaGetMemoryProperties(m_graphics.allocator, &props);
+			if (props != nullptr) {
+				for (uint32_t type = 0; type < props->memoryTypeCount; ++type) {
+					const auto& mt = stats.memoryType[type];
+					if (mt.statistics.allocationBytes == 0 && mt.statistics.blockBytes == 0) {
+						continue;
+					}
+					std::printf("  VMA type %u heap %u: allocations=%u allocBytes=%llu "
+					            "blocks=%u blockBytes=%llu\n",
+					            type, props->memoryTypes[type].heapIndex,
+					            mt.statistics.allocationCount,
+					            static_cast<unsigned long long>(mt.statistics.allocationBytes),
+					            mt.statistics.blockCount,
+					            static_cast<unsigned long long>(mt.statistics.blockBytes));
+				}
+			}
+		}
 		std::fflush(stdout);
 		DumpRecordedGpuWork(hung_tick);
 		EXIT("vkQueueSubmit failed: %s, tick=%" PRIu64 "\n", vk::to_string(result).c_str(), tick);

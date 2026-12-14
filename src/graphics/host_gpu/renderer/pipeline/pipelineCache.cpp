@@ -183,6 +183,13 @@ static bool ApplySpirvLoopCap(std::vector<uint32_t>& words, uint32_t cap) {
 	if (const0 == 0 || const1 == 0) {
 		return false;
 	}
+	for (const auto& in: instrs) {
+		if (in.op == 224) { // OpControlBarrier
+			// Forcing a per-lane loop exit around a workgroup barrier can
+			// deadlock the dispatch, so leave barrier modules uncapped.
+			return false;
+		}
+	}
 
 	struct Block {
 		uint32_t      id = 0;

@@ -125,6 +125,22 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 		allocation_info.flags          = attempt.flags;
 		allocation_info.usage          = AllocationUsage(usage);
 		allocation_info.preferredFlags = attempt.preferred;
+		// Under VRAM pressure, large guest buffers may live in host memory:
+		// the PS5's unified pool is bigger than this card's VRAM.
+		if (usage == MemoryUsage::DeviceLocal && size >= (256ull << 20)) {
+			VmaBudget budgets[VK_MAX_MEMORY_HEAPS] {};
+			vmaGetHeapBudgets(graphics.allocator, budgets);
+			if (budgets[0].budget != 0 && budgets[0].usage >= budgets[0].budget / 2) {
+				allocation_info.usage          = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+				allocation_info.preferredFlags = VkMemoryPropertyFlags {};
+				static std::atomic_uint spill_log {0};
+				if (spill_log.fetch_add(1, std::memory_order_relaxed) < 8) {
+					std::printf("Buffer: large allocation 0x%llx spilled to host memory\n",
+					            static_cast<unsigned long long>(size));
+					std::fflush(stdout);
+				}
+			}
+		}
 
 		m_allocation  = nullptr;
 		native_buffer = VK_NULL_HANDLE;
@@ -155,6 +171,11 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 	EXIT_NOT_IMPLEMENTED(result != VK_SUCCESS);
 
 	m_buffer = native_buffer;
+	if (size >= (64ull << 20)) {
+		std::printf("Buffer: large allocation size=0x%llx usage=%u\n",
+		     static_cast<unsigned long long>(size), static_cast<uint32_t>(usage));
+		std::fflush(stdout);
+	}
 	if (with_bda) {
 		vk::BufferDeviceAddressInfo address_info {};
 		address_info.buffer = m_buffer;
