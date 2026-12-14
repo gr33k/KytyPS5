@@ -412,6 +412,14 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	pipeline_info.pDynamicState       = &dynamic_state;
 	pipeline_info.layout              = pipeline.pipeline_layout;
 
+	std::printf("creating graphics pipeline: vs=0x%llX ps=0x%llX colors=%u color0=%d depth=%d stencil=%d\n",
+	            static_cast<unsigned long long>(vertex.id),
+	            pixel != nullptr ? static_cast<unsigned long long>(pixel->id) : 0ull,
+	            static_cast<unsigned>(rendering.color_count),
+	            rendering.color_count > 0 ? static_cast<int>(rendering.color_formats[0]) : -1,
+	            static_cast<int>(rendering.depth_format),
+	            static_cast<int>(rendering.stencil_format));
+	std::fflush(stdout);
 	const auto result = graphics.device.createGraphicsPipelines(driver_cache, 1, &pipeline_info,
 	                                                            nullptr, &pipeline.pipeline);
 	if (result != vk::Result::eSuccess) {
