@@ -200,11 +200,9 @@ ConfigurationListWidget::ConfigurationListWidget(QWidget* parent)
 	m_ui->setupUi(this);
 
 	m_ui->refresh_action->setShortcuts(QKeySequence::Refresh);
-	m_ui->refresh_button->setDefaultAction(m_ui->refresh_action);
 	addAction(m_ui->refresh_action);
 
 	UpdateToolbarIcons();
-	m_ui->global_settings_button->setToolTip(tr("Edit global settings and game folders"));
 	m_ui->input_mapping_button->setToolTip(tr("Edit global input mapping"));
 
 	m_ui->delete_button->setEnabled(false);
@@ -232,8 +230,6 @@ ConfigurationListWidget::ConfigurationListWidget(QWidget* parent)
 
 	connect(m_ui->refresh_action, &QAction::triggered, this,
 	        &ConfigurationListWidget::ScanGameDirectory);
-	connect(m_ui->global_settings_button, &QToolButton::clicked, this,
-	        &ConfigurationListWidget::edit_global_settings);
 	connect(m_ui->input_mapping_button, &QToolButton::clicked, this,
 	        &ConfigurationListWidget::edit_input_mapping);
 	connect(m_ui->edit_button, &QToolButton::clicked, this,
@@ -363,9 +359,6 @@ void ConfigurationListWidget::UpdateToolbarIcons() {
 		button->setIcon(QIcon(pixmap));
 	};
 
-	set_icon(m_ui->refresh_button, QStringLiteral(":/icons/refresh.svg"));
-	m_ui->refresh_action->setIcon(m_ui->refresh_button->icon());
-	set_icon(m_ui->global_settings_button, QStringLiteral(":/icons/global-settings.svg"));
 	set_icon(m_ui->input_mapping_button, QStringLiteral(":/icons/input-mapping.svg"));
 	set_icon(m_ui->edit_button, QStringLiteral(":/icons/edit-configuration.svg"));
 	set_icon(m_ui->delete_button, QStringLiteral(":/icons/remove-configuration.svg"));
