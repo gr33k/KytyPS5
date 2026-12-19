@@ -37,6 +37,44 @@ constexpr uint32_t NormalizeRegisterOffset(uint32_t raw_offset) {
 	return raw_offset & ~RegisterSelectorMask;
 }
 
+// KYTY_DROP_STALE_REG_LISTS=1 (default off): an indirect register list can
+// hold entries that are not register pairs at all around boot and scene
+// changes (offsets read before written or after reuse). Applying the pairs
+// that happen to decode puts random values into real registers, so a list
+// with an offset outside its register file is dropped whole.
+bool DropStaleRegisterLists() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_DROP_STALE_REG_LISTS");
+		return value != nullptr && std::strcmp(value, "0") != 0;
+	}();
+	return on;
+}
+
+bool IndirectRegisterListIsStale(const uint32_t* list, uint32_t count, uint32_t num_regs,
+                                 uint32_t nop, const char* kind) {
+	if (!DropStaleRegisterLists()) {
+		return false;
+	}
+	for (uint32_t i = 0; i < count; i++) {
+		const auto raw    = list[i * 2u];
+		const auto offset = NormalizeRegisterOffset(raw);
+		if (raw == 0xffffffffu || offset == nop || (raw == 0u && list[i * 2u + 1u] == 0u)) {
+			continue;
+		}
+		if (offset >= num_regs) {
+			static std::atomic<uint32_t> reports {0};
+			const auto report = reports.fetch_add(1, std::memory_order_relaxed);
+			if (report < 16u || (report & (report + 1u)) == 0u) {
+				LOGF("\t temporary: dropping stale indirect %s register list at %p: entry %" PRIu32
+				     " of %" PRIu32 " has offset 0x%08" PRIx32 " (%" PRIu32 " dropped so far)\n",
+				     kind, static_cast<const void*>(list), i, count, raw, report + 1u);
+			}
+			return true;
+		}
+	}
+	return false;
+}
+
 } // namespace
 
 static HW::BlendControl DecodeBlendControl(uint32_t value) {
@@ -990,6 +1028,9 @@ KYTY_CP_OP_PARSER(CpOpIndirectCxRegs) {
 	if (indirect_buffer == nullptr) {
 		EXIT("indirect CX registers have null address, num_regs = %" PRIu32 "\n", indirect_num_dw);
 	}
+	if (IndirectRegisterListIsStale(indirect_buffer, indirect_num_dw, Pm4::CX_NUM, Pm4::CX_NOP, "CX")) {
+		return KYTY_PM4_LEN(cmd_id) - 1u;
+	}
 	for (uint32_t i = 0; i < indirect_num_dw; i++, indirect_buffer += 2) {
 		// Keep the encoded offset for packet control values, and use the normalized offset
 		// only for register dispatch.
@@ -1059,6 +1100,9 @@ KYTY_CP_OP_PARSER(CpOpIndirectShRegs) {
 	if (indirect_buffer == nullptr) {
 		EXIT("indirect SH registers have null address, num_regs = %" PRIu32 "\n", indirect_num_dw);
 	}
+	if (IndirectRegisterListIsStale(indirect_buffer, indirect_num_dw, Pm4::SH_NUM, Pm4::SH_NOP, "SH")) {
+		return KYTY_PM4_LEN(cmd_id) - 1u;
+	}
 	const auto indirect_address = reinterpret_cast<uint64_t>(indirect_buffer);
 
 	for (uint32_t i = 0; i < indirect_num_dw; i++, indirect_buffer += 2) {
@@ -1111,6 +1155,9 @@ KYTY_CP_OP_PARSER(CpOpIndirectUcRegs) {
 	}
 	if (indirect_buffer == nullptr) {
 		EXIT("indirect UC registers have null address, num_regs = %" PRIu32 "\n", indirect_num_dw);
+	}
+	if (IndirectRegisterListIsStale(indirect_buffer, indirect_num_dw, Pm4::UC_NUM, Pm4::UC_NOP, "UC")) {
+		return KYTY_PM4_LEN(cmd_id) - 1u;
 	}
 	for (uint32_t i = 0; i < indirect_num_dw; i++, indirect_buffer += 2) {
 		auto raw_cmd_offset = indirect_buffer[0];
