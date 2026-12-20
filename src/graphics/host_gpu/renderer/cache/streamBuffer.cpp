@@ -74,8 +74,12 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 	buffer_info.usage       = flags;
 
 	const bool with_bda = bool(flags & vk::BufferUsageFlagBits::eShaderDeviceAddress);
+	// Only large device-address buffers keep dedicated allocations: small ones
+	// are made and freed by the cache's joins in the thousands per frame, and
+	// each dedicated allocation is its own vkAllocateMemory/vkFreeMemory.
+	constexpr uint64_t SmallBdaSuballocLimit = 64ull << 20u;
 	const VmaAllocationCreateFlags bda_flag =
-	    with_bda ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0;
+	    with_bda && size > SmallBdaSuballocLimit ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0;
 	const VmaAllocationCreateFlags base_flags =
 	    VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT | bda_flag | AllocationFlags(usage);
 	const VkMemoryPropertyFlags preferred =
