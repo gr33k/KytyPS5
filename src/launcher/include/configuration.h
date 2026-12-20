@@ -115,7 +115,7 @@ public:
 	// Controller preferences always come from the global configuration.
 	ControllerSettings controller;
 
-	QString                screen_resolution           = QStringLiteral("1280x720");
+	QString                screen_resolution           = QStringLiteral("1920x1080");
 	QString                user_name                   = "Kyty";
 	int                    user_id                     = Config::DEFAULT_USER_ID;
 	QString                audio_input_device;
