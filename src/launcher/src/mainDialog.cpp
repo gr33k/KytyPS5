@@ -9,7 +9,7 @@
 #include "launcherTheme.h"
 #include "patchesDialog.h"
 #include "titleSound.h"
-#include "trophyViewerDialog.h"
+#include "common/archive.h"
 #include "updateChecker.h"
 
 #include <QApplication>
@@ -56,6 +56,8 @@
 #include <QStyleHints>
 #include <QTextStream>
 #include <QToolBar>
+#include <QToolButton>
+#include <QTimer>
 #include <QTemporaryDir>
 #include <QUrl>
 #include <QVariant>
@@ -189,6 +191,10 @@ void MainDialogPrivate::Setup(MainDialog* main_dialog) {
 	m_update_checker = new UpdateChecker(main_dialog);
 
 	BuildChrome();
+	connect(m_ui->widget, &ConfigurationListWidget::Scanning, this, [this](bool active) {
+		m_action_rescan->setEnabled(!active);
+		m_action_rescan->setIconText(active ? tr("Scanning…") : tr("Rescan"));
+	});
 	m_action_updates->setVisible(UpdateChecker::IsSupported());
 	m_action_check_startup->setVisible(UpdateChecker::IsSupported());
 
@@ -211,19 +217,14 @@ void MainDialogPrivate::Setup(MainDialog* main_dialog) {
 
 	connect(m_update_checker, &UpdateChecker::CheckingChanged, m_action_updates,
 	        &QAction::setDisabled);
-	connect(main_dialog, &MainDialog::Resize, this, [this]() {
-		m_toolbar->setToolButtonStyle(m_main_dialog->width() < 940
-		                                  ? Qt::ToolButtonIconOnly : Qt::ToolButtonTextBesideIcon);
-		SaveWindowState();
-	});
+	auto* save_timer = new QTimer(this);
+	save_timer->setSingleShot(true);
+	connect(save_timer, &QTimer::timeout, this, &MainDialogPrivate::SaveWindowState);
+	connect(main_dialog, &MainDialog::Resize, this, [save_timer]() { save_timer->start(400); });
 
 	connect(m_update_checker, &UpdateChecker::InstallingChanged, this, &MainDialogPrivate::Update);
 	connect(m_update_checker, &UpdateChecker::InstallingChanged, m_action_updates,
 	        &QAction::setDisabled);
-	connect(main_dialog, &MainDialog::Resize, [this]() {
-		g_last_geometry = m_main_dialog->saveGeometry();
-		m_ui->widget->WriteSettings();
-	});
 
 	connect(&m_process,
 	        static_cast<void (QProcess::*)(int, QProcess::ExitStatus)>(&QProcess::finished),
@@ -317,14 +318,14 @@ void MainDialogPrivate::BuildChrome() {
 
 	m_action_trophies = new QAction(
 	    QIcon(QStringLiteral(":/icons/trophy.svg")),
-	    tr("View &Trophies..."), window);
+	    tr("&Selected Game"), window);
 	m_action_trophies->setStatusTip(tr("View the selected game's trophies"));
 	connect(m_action_trophies, &QAction::triggered, m_ui->widget,
 	        &ConfigurationListWidget::ViewTrophies);
 
 	auto* action_trophy_overview = new QAction(
 	    QIcon(QStringLiteral(":/icons/trophy.svg")),
-	    tr("Trophy &Overview"), window);
+	    tr("&All Games"), window);
 	action_trophy_overview->setStatusTip(tr("View trophies across all games"));
 	connect(action_trophy_overview, &QAction::triggered, m_ui->widget,
 	        &ConfigurationListWidget::ViewTrophyOverview);
@@ -342,7 +343,7 @@ void MainDialogPrivate::BuildChrome() {
 	        &ConfigurationListWidget::edit_global_settings);
 
 	auto* action_inputs = new QAction(QIcon(QStringLiteral(":/icons/input-mapping.svg")),
-	                                  tr("&Input Mapping..."), window);
+	                                  tr("&Controls..."), window);
 	action_inputs->setStatusTip(tr("Edit the global input mapping"));
 	connect(action_inputs, &QAction::triggered, m_ui->widget,
 	        &ConfigurationListWidget::edit_input_mapping);
@@ -381,7 +382,7 @@ void MainDialogPrivate::BuildChrome() {
 	connect(action_about_qt, &QAction::triggered, window,
 	        [window]() { QMessageBox::aboutQt(window); });
 
-	auto* menu_file = window->menuBar()->addMenu(tr("&File"));
+	auto* menu_file = window->menuBar()->addMenu(tr("&Library"));
 	menu_file->addAction(action_add_folder);
 	menu_file->addAction(m_action_install_pkg);
 	menu_file->addAction(action_rescan);
@@ -392,24 +393,18 @@ void MainDialogPrivate::BuildChrome() {
 	menu_game->addAction(m_action_run);
 	menu_game->addSeparator();
 	menu_game->addAction(m_action_open_folder);
-	menu_game->addAction(m_action_trophies);
 	menu_game->addAction(m_action_patches);
 	menu_game->addSeparator();
 	menu_game->addAction(m_action_edit);
 	menu_game->addAction(m_action_delete);
-	menu_game->addSeparator();
-
 	auto* action_log_folder =
 	    new QAction(window->style()->standardIcon(QStyle::SP_DirIcon), tr("Open Log &Folder"), window);
 	action_log_folder->setStatusTip(tr("Open the folder with per-game emulator logs"));
 	connect(action_log_folder, &QAction::triggered, this,
 	        &MainDialogPrivate::OpenLogFolder);
-	menu_game->addAction(action_log_folder);
-
-	auto* menu_tools = window->menuBar()->addMenu(tr("&Tools"));
+	auto* menu_tools = window->menuBar()->addMenu(tr("&Settings"));
 	menu_tools->addAction(action_global);
 	menu_tools->addAction(action_inputs);
-	menu_tools->addAction(action_trophy_overview);
 
 	auto* action_pkg_folder = new QAction(tr("Set Package Install &Folder..."), window);
 	action_pkg_folder->setStatusTip(
@@ -423,7 +418,7 @@ void MainDialogPrivate::BuildChrome() {
 			m_ui->widget->WriteSettings();
 		}
 	});
-	menu_tools->addAction(action_pkg_folder);
+	menu_file->insertAction(action_rescan, action_pkg_folder);
 
 	auto* menu_view = window->menuBar()->addMenu(tr("&View"));
 	menu_view->addAction(action_find);
@@ -452,6 +447,8 @@ void MainDialogPrivate::BuildChrome() {
 	        &MainDialogPrivate::RebuildColumnsMenu);
 
 	auto* menu_help = window->menuBar()->addMenu(tr("&Help"));
+	menu_help->addAction(action_log_folder);
+	menu_help->addSeparator();
 	menu_help->addAction(m_action_updates);
 	menu_help->addAction(m_action_check_startup);
 	menu_help->addSeparator();
@@ -466,20 +463,27 @@ void MainDialogPrivate::BuildChrome() {
 	m_action_install_pkg->setIconText(tr("Install PKG"));
 	action_rescan->setIconText(tr("Rescan"));
 	action_global->setIconText(tr("Global Settings"));
+	action_inputs->setIconText(tr("Controls"));
+	m_action_edit->setIconText(tr("Game Settings"));
 	m_toolbar->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
 	m_toolbar->addAction(m_action_run);
+	auto* game_separator = m_toolbar->addSeparator();
 	m_toolbar->addAction(m_action_install_pkg);
-	m_toolbar->addAction(action_rescan);
-	m_toolbar->addSeparator();
-	m_toolbar->addAction(action_global);
-	for (auto* action: {action_inputs, m_action_edit, action_trophy_overview}) {
-		action->setPriority(QAction::LowPriority);
-		m_toolbar->addAction(action);
-	}
+	auto* trophy_menu = new QMenu(tr("Trophies"), window);
+	trophy_menu->addAction(m_action_trophies);
+	trophy_menu->addAction(action_trophy_overview);
+	auto* trophy_action = trophy_menu->menuAction();
+	m_toolbar->addAction(trophy_action);
+	auto* trophy_button = qobject_cast<QToolButton*>(m_toolbar->widgetForAction(trophy_action));
+	trophy_button->setPopupMode(QToolButton::InstantPopup);
+	connect(action_trophy_overview, &QAction::changed, trophy_menu, [trophy_menu, action_trophy_overview]() {
+		trophy_menu->setIcon(action_trophy_overview->icon());
+	});
 
+	auto* settings_separator = m_toolbar->addSeparator();
 	auto* spacer = new QWidget(m_toolbar);
 	spacer->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
-	m_toolbar->addWidget(spacer);
+	auto* spacer_action = m_toolbar->addWidget(spacer);
 	m_toolbar->addWidget(m_ui->widget->SearchField());
 	m_toolbar->addSeparator();
 	auto* action_grid_view = new QAction(QIcon(QStringLiteral(":/icons/grid-view.svg")),
@@ -511,6 +515,36 @@ void MainDialogPrivate::BuildChrome() {
 	        &ConfigurationListWidget::WriteSettings);
 	grid_size_slider->setFixedWidth(100);
 	auto* grid_slider_action = m_toolbar->addWidget(grid_size_slider);
+	// Keep text labels and search visible even when the window is narrow.
+	auto* more = new QMenu(tr("More"), window);
+	more->addAction(m_action_edit);
+	more->addAction(action_rescan);
+	more->addSeparator();
+	more->addAction(action_inputs);
+	more->addAction(action_global);
+	auto* more_action = more->menuAction();
+	m_toolbar->insertAction(spacer_action, more_action);
+	qobject_cast<QToolButton*>(m_toolbar->widgetForAction(more_action))->setPopupMode(
+	    QToolButton::InstantPopup);
+	const auto fit_toolbar = [=, this]() {
+		const bool compact = window->width() < 950;
+		m_toolbar->setToolButtonStyle(window->width() < 1090 ? Qt::ToolButtonTextOnly
+		                                                     : Qt::ToolButtonTextBesideIcon);
+		if (compact && m_toolbar->actions().contains(action_rescan)) {
+			for (auto* action: {action_rescan, m_action_edit, action_inputs, action_global}) {
+				m_toolbar->removeAction(action);
+			}
+		} else if (!compact && !m_toolbar->actions().contains(action_rescan)) {
+			m_toolbar->insertAction(game_separator, m_action_edit);
+			m_toolbar->insertAction(trophy_action, action_rescan);
+			m_toolbar->insertAction(spacer_action, action_inputs);
+			m_toolbar->insertAction(spacer_action, action_global);
+		}
+		settings_separator->setVisible(!compact);
+		more_action->setVisible(compact);
+	};
+	connect(window, &MainDialog::Resize, this, fit_toolbar);
+	fit_toolbar();
 	grid_slider_action->setVisible(m_ui->widget->IsGridView());
 	connect(action_grid_view, &QAction::toggled, grid_slider_action, &QAction::setVisible);
 	connect(grid_size_slider, &QSlider::valueChanged, this, [this, grid_size_slider]() {
@@ -520,6 +554,11 @@ void MainDialogPrivate::BuildChrome() {
 	UpdateToolbarIcons();
 
 	menu_view->addSeparator();
+	// The trophy menu remains accessible if the toolbar is hidden.
+	connect(menu_view, &QMenu::aboutToShow, this, [this, menu_view, trophy_action]() {
+		if (m_toolbar->isVisible()) menu_view->removeAction(trophy_action);
+		else menu_view->insertAction(m_toolbar->toggleViewAction(), trophy_action);
+	});
 	menu_view->addAction(m_toolbar->toggleViewAction());
 
 	m_status_games    = new QLabel(window);
@@ -646,15 +685,13 @@ void MainDialogPrivate::FindInterpreter() {
 	if (found) {
 		m_status_emulator->setText(tr("Emulator: ") + m_interpreter);
 
-		QProcess test;
-		test.setProgram(m_interpreter);
-		test.start();
-		test.waitForFinished();
-
-		auto output = QString(test.readAllStandardOutput());
-		auto lines  = output.split(QRegularExpression("[\r\n]"), Qt::SkipEmptyParts);
-
-		if (lines.count() >= 2) {
+		auto* test = new QProcess(this);
+		test->setProgram(m_interpreter);
+		connect(test, &QProcess::finished, this, [this, test]() {
+			test->deleteLater();
+			const auto output = QString::fromLocal8Bit(test->readAllStandardOutput());
+			const auto lines = output.split(QRegularExpression("[\r\n]"), Qt::SkipEmptyParts);
+			if (lines.count() < 2) return;
 			m_version = lines.at(0).startsWith("exe_name") ? lines.at(1) : lines.at(0);
 			QString ver_short = m_version;
 			const QRegularExpression ver_re(QStringLiteral("ver\\s*=\\s*([^,]+)"));
@@ -664,9 +701,13 @@ void MainDialogPrivate::FindInterpreter() {
 			}
 			m_status_emulator->setText(tr("Version: %1").arg(ver_short));
 			m_status_emulator->setToolTip(m_interpreter + QStringLiteral("\n") + m_version);
-		} else {
-			found = false;
-		}
+		});
+		connect(test, &QProcess::errorOccurred, this, [this, test](QProcess::ProcessError error) {
+			m_status_emulator->setText(tr("Emulator check failed: %1").arg(test->errorString()));
+			if (error == QProcess::FailedToStart) test->deleteLater();
+		});
+		QTimer::singleShot(10000, test, &QProcess::kill);
+		test->start();
 	}
 
 	if (!found) {
@@ -1411,7 +1452,6 @@ void MainDialogPrivate::Update() {
 	                    !m_update_checker->IsInstalling());
 	bool    folder_open = false;
 	bool    has_patches = false;
-	bool    has_trophies = false;
 	QString status_text;
 
 
@@ -1421,10 +1461,8 @@ void MainDialogPrivate::Update() {
 	if (item != nullptr) {
 		const auto& info = item->GetInfo();
 		auto        dir  = info.basedir;
-		run_enabled      = !dir.isEmpty() && (QDir(dir).exists() || GameContent::IsArchive(dir));
-		if (!info.basedir.isEmpty() && QDir(info.basedir).exists()) {
-			folder_open = true;
-		}
+		run_enabled = run_enabled && !dir.isEmpty();
+		folder_open = !dir.isEmpty() && !Common::IsSupportedArchive(GameContent::ToPath(dir));
 		if (!info.name.isEmpty()) {
 			const QString name   = info.name.toHtmlEscaped();
 			const QString serial = info.title_id.toHtmlEscaped();
@@ -1441,7 +1479,6 @@ void MainDialogPrivate::Update() {
 			}
 		}
 		has_patches  = Cheats::IsSupportedTitleId(info.title_id);
-		has_trophies = TrophyViewerDialog::HasTrophyData(&info);
 	}
 
 	const bool item_busy = (item != nullptr && item->IsRunning());
@@ -1453,7 +1490,7 @@ void MainDialogPrivate::Update() {
 	                            item->GetInfo().custom_settings);
 	m_action_open_folder->setEnabled(folder_open);
 	m_action_patches->setEnabled(item != nullptr && !item_busy && has_patches);
-	m_action_trophies->setEnabled(item != nullptr && has_trophies);
+	m_action_trophies->setEnabled(item != nullptr);
 
 	m_status_games->setText(status_text);
 

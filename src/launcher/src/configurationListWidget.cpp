@@ -29,6 +29,7 @@
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFutureWatcher>
+#include <QTimer>
 #include <QHeaderView>
 #include <QIcon>
 #include <QInputDialog>
@@ -250,13 +251,14 @@ ConfigurationListWidget::ConfigurationListWidget(QWidget* parent)
 	if (m_compatibility->IsLocal()) {
 		m_compatibility->Load();
 	}
-	ScanGameDirectory();
+	QTimer::singleShot(0, this, &ConfigurationListWidget::ScanGameDirectory);
 	if (!m_compatibility->IsLocal()) {
 		m_compatibility->Load();
 	}
 }
 
 ConfigurationListWidget::~ConfigurationListWidget() {
+	if (m_scan) m_scan->cancel();
 	qDeleteAll(m_custom_infos);
 	delete m_ui;
 }
@@ -646,16 +648,131 @@ void ConfigurationListWidget::AddGameDirectory(const QString& directory) {
 }
 
 bool ConfigurationListWidget::HasValidGameDirectory() const {
-	for (const auto& dir: m_game_dirs) {
-		if (!dir.isEmpty() && QDir(dir).exists()) {
-			return true;
+	// A mapped drive may be offline. Let the worker check availability.
+	return !m_game_dirs.isEmpty();
+}
+
+struct LibraryEntry {
+	QString base;
+	QString game_path;
+	QString legacy_game_path;
+	GameMetadata metadata;
+	bool archive;
+};
+
+using LibraryEntries = std::vector<LibraryEntry>;
+
+static void DiscoverLibrary(QPromise<LibraryEntries>& promise, const QStringList& directories) {
+	LibraryEntries results;
+	const QString eboot_name = QStringLiteral("eboot.bin");
+	QSet<QString> found_games;
+	const auto add_game = [&found_games, &eboot_name, &results](const QString& base, const QString& game_path,
+	                                       const QString& legacy_game_path, const QString& fallback,
+	                                       bool archive) {
+		const QString game_key = PathKey(game_path);
+		if (game_key.isEmpty() || found_games.contains(game_key)) {
+			return;
+		}
+		// Reuse the archive index for validation and metadata reads.
+		const auto reader = archive ? Common::OpenArchive(GameContent::ToPath(base)) : nullptr;
+		if (archive && (reader == nullptr || !GameContent::FileExists(base, eboot_name))) {
+			return;
+		}
+		found_games.insert(game_key);
+
+		const auto metadata =
+		    GetGameMetadata(GameContent::ReadFile(base, QStringLiteral("sce_sys/param.json"),
+		                                          GameContent::MaxMetadataSize),
+		                    fallback);
+		results.push_back({base, game_path, legacy_game_path, metadata, archive});
+	};
+	const auto scan_archives = [&add_game](const QDir& directory, const QDir& root) {
+		const auto entries = directory.entryInfoList(QDir::Files | QDir::NoSymLinks, QDir::Name);
+		for (const auto& archive: entries) {
+			const auto base = archive.absoluteFilePath();
+			if (!Common::IsSupportedArchive(GameContent::ToPath(base))) {
+				continue;
+			}
+			add_game(base, QDir::cleanPath(base), root.relativeFilePath(base),
+			         archive.completeBaseName(), true);
+		}
+	};
+
+	for (const auto& root_path: directories) {
+		if (promise.isCanceled()) return;
+		QDir root(root_path);
+		if (root_path.isEmpty() || !root.exists()) {
+			continue;
+		}
+
+		// The package installer registers the game directory itself.
+		if (root.exists(eboot_name)) {
+			add_game(root.absolutePath(), NormalizeGameDirectory(root.absolutePath()),
+			         root.dirName(), root.dirName(), false);
+			continue;
+		}
+		scan_archives(root, root);
+		QList<QDir> pending_dirs;
+		const auto  root_subdirs =
+		    root.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks);
+		for (const auto& subdir: root_subdirs) {
+			if (subdir.fileName().startsWith(QStringLiteral(".kyty-install-"))) continue;
+			pending_dirs.append(QDir(subdir.absoluteFilePath()));
+		}
+
+		while (!pending_dirs.isEmpty()) {
+			if (promise.isCanceled()) return;
+			QDir game_dir = pending_dirs.takeFirst();
+			scan_archives(game_dir, root);
+
+			if (game_dir.exists(eboot_name)) {
+				const QString game_path        = NormalizeGameDirectory(game_dir.absolutePath());
+				const QString legacy_game_path = root.relativeFilePath(game_dir.absolutePath());
+				add_game(game_dir.absolutePath(), game_path, legacy_game_path, game_dir.dirName(),
+				         false);
+				continue;
+			}
+
+			const auto subdirs =
+			    game_dir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks);
+			for (const auto& subdir: subdirs) {
+				if (subdir.fileName().startsWith(QStringLiteral(".kyty-install-"))) continue;
+				pending_dirs.append(QDir(subdir.absoluteFilePath()));
+			}
 		}
 	}
 
-	return false;
+	promise.addResult(std::move(results));
 }
 
 void ConfigurationListWidget::ScanGameDirectory() {
+	// Leave the current library usable while a slow or remote folder is being read.
+	if (m_scan != nullptr) {
+		m_scan->cancel();
+		m_scan->deleteLater();
+	}
+	auto* watcher = new QFutureWatcher<LibraryEntries>(this);
+	m_scan = watcher;
+	emit Scanning(true);
+	connect(watcher, &QFutureWatcher<LibraryEntries>::finished, this, [this, watcher]() {
+		if (watcher == m_scan) FinishScan();
+	});
+	watcher->setFuture(QtConcurrent::run(DiscoverLibrary, m_game_dirs));
+}
+
+void ConfigurationListWidget::FinishScan() {
+	if (!m_scan || !m_scan->isFinished()) return;
+	// Editors and context menus can still hold a pointer to the current row.
+	if (QApplication::activeModalWidget() || QApplication::activePopupWidget()) {
+		QTimer::singleShot(150, this, &ConfigurationListWidget::FinishScan);
+		return;
+	}
+	auto* watcher = m_scan;
+	m_scan = nullptr;
+	watcher->deleteLater();
+	emit Scanning(false);
+	if (watcher->isCanceled()) return;
+	auto entries = watcher->future().takeResult();
 	// Commit an active inline editor before destroying its row or replacing its data.
 	if (auto* focused = QApplication::focusWidget();
 	    focused != nullptr && m_ui->cfgs_list->isAncestorOf(focused)) {
@@ -683,28 +800,9 @@ void ConfigurationListWidget::ScanGameDirectory() {
 		}
 	}
 
-	const QString eboot_name = QStringLiteral("eboot.bin");
-	QSet<QString> found_games;
-	const auto add_game = [this, &found_games, &eboot_name,
-	                       &running_items](const QString& base, const QString& game_path,
-	                                       const QString& legacy_game_path, const QString& fallback,
-	                                       bool archive) {
-		const QString game_key = PathKey(game_path);
-		if (game_key.isEmpty() || found_games.contains(game_key)) {
-			return;
-		}
-		// Keep the index and decompression cache alive through validation, metadata and icon
-		// reads, after rejecting duplicate candidates from overlapping game folders.
-		const auto reader = archive ? Common::OpenArchive(GameContent::ToPath(base)) : nullptr;
-		if (archive && (reader == nullptr || !GameContent::FileExists(base, eboot_name))) {
-			return;
-		}
-		found_games.insert(game_key);
-
-		const auto metadata =
-		    GetGameMetadata(GameContent::ReadFile(base, QStringLiteral("sce_sys/param.json"),
-		                                          GameContent::MaxMetadataSize),
-		                    fallback);
+	const auto add_game = [this, &running_items](const LibraryEntry& entry) {
+		const auto& [base, game_path, legacy_game_path, metadata, archive] = entry;
+		const auto game_key = PathKey(game_path);
 		auto info = std::make_unique<Configuration>();
 		info->custom_settings =
 		    FindCustomInfo(&m_custom_infos, game_path, legacy_game_path) != nullptr;
@@ -752,60 +850,7 @@ void ConfigurationListWidget::ScanGameDirectory() {
 			SelectItem(item);
 		});
 	};
-	const auto scan_archives = [&add_game](const QDir& directory, const QDir& root) {
-		const auto entries = directory.entryInfoList(QDir::Files | QDir::NoSymLinks, QDir::Name);
-		for (const auto& archive: entries) {
-			const auto base = archive.absoluteFilePath();
-			if (!Common::IsSupportedArchive(GameContent::ToPath(base))) {
-				continue;
-			}
-			add_game(base, QDir::cleanPath(base), root.relativeFilePath(base),
-			         archive.completeBaseName(), true);
-		}
-	};
-
-	for (const auto& root_path: m_game_dirs) {
-		QDir root(root_path);
-		if (root_path.isEmpty() || !root.exists()) {
-			continue;
-		}
-
-		// The package installer registers the game directory itself.
-		if (root.exists(eboot_name)) {
-			add_game(root.absolutePath(), NormalizeGameDirectory(root.absolutePath()),
-			         root.dirName(), root.dirName(), false);
-			continue;
-		}
-		scan_archives(root, root);
-		QList<QDir> pending_dirs;
-		const auto  root_subdirs =
-		    root.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks);
-		for (const auto& subdir: root_subdirs) {
-			if (subdir.fileName().startsWith(QStringLiteral(".kyty-install-"))) continue;
-			pending_dirs.append(QDir(subdir.absoluteFilePath()));
-		}
-
-		while (!pending_dirs.isEmpty()) {
-			QDir game_dir = pending_dirs.takeFirst();
-			scan_archives(game_dir, root);
-
-			if (game_dir.exists(eboot_name)) {
-				const QString game_path        = NormalizeGameDirectory(game_dir.absolutePath());
-				const QString legacy_game_path = root.relativeFilePath(game_dir.absolutePath());
-				add_game(game_dir.absolutePath(), game_path, legacy_game_path, game_dir.dirName(),
-				         false);
-				continue;
-			}
-
-			const auto subdirs =
-			    game_dir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks);
-			for (const auto& subdir: subdirs) {
-				if (subdir.fileName().startsWith(QStringLiteral(".kyty-install-"))) continue;
-				pending_dirs.append(QDir(subdir.absoluteFilePath()));
-			}
-		}
-	}
-
+	for (const auto& entry: entries) add_game(entry);
 	m_ui->cfgs_list->setSortingEnabled(sorting_enabled);
 	if (sorting_enabled) {
 		m_ui->cfgs_list->sortItems(sort_column, sort_order);
@@ -1274,8 +1319,6 @@ void ConfigurationListWidget::ShowContextMenu(QTreeWidgetItem* witem) {
 
 	QMenu      menu;
 	const auto save_data_dirs = item != nullptr ? GetSaveDataDirs(item->GetInfo()) : QStringList();
-	const bool has_trophy_data =
-	    item != nullptr && TrophyViewerDialog::HasTrophyData(&item->GetInfo());
 
 	QAction* action_run = menu.addAction(tr("Run"), this, SIGNAL(Run()));
 	if (item != nullptr && item->GetInfo().activity_intent) {
@@ -1362,7 +1405,6 @@ void ConfigurationListWidget::ShowContextMenu(QTreeWidgetItem* witem) {
 		action_run->setDisabled(item->IsRunning());
 		const auto& base = item->GetInfo().basedir;
 		action_open_folder->setDisabled(!QDir(base).exists() && !GameContent::IsArchive(base));
-		action_view_trophies->setDisabled(!has_trophy_data);
 		action_compress->setDisabled(item->IsRunning() || !QDir(base).exists());
 		action_remove_save_data->setDisabled(item->IsRunning() || save_data_dirs.isEmpty());
 		action_edit->setDisabled(item->IsRunning());

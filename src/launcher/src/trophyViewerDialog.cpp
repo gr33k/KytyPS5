@@ -9,6 +9,9 @@
 #include <QDateTime>
 #include <QDialogButtonBox>
 #include <QFileInfo>
+#include <QFutureWatcher>
+#include <QProgressDialog>
+#include <QtConcurrentRun>
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QImage>
@@ -28,18 +31,50 @@
 #include <QVBoxLayout>
 
 #include <utility>
+#include <optional>
 
 namespace {
 
 static const QRegularExpression TrophyFilePattern(QStringLiteral("^trophy(\\d+)\\.ucp$"));
 
-static QStringList FindTrophyFiles(const Configuration* info) {
-	if (info == nullptr || info->basedir.isEmpty()) {
+// A worker can outlive the dialog after cancellation. Copy only plain data.
+struct TrophyGame {
+	QString base;
+	QString title_id;
+	int user_id;
+	int language;
+	explicit TrophyGame(const Configuration& info)
+	    : base(info.basedir), title_id(info.title_id), user_id(info.user_id),
+	      language(info.console_language) {}
+};
+
+template<class Result, class Work>
+static std::optional<Result> ReadTrophies(QWidget* parent, int count, Work work) {
+	QProgressDialog progress(QObject::tr("Reading trophies…"), QObject::tr("Cancel"), 0, count, parent);
+	progress.setWindowTitle(QObject::tr("Trophies"));
+	progress.setAutoClose(false);
+	progress.setAutoReset(false);
+	progress.setMinimumDuration(0);
+	QFutureWatcher<Result> watcher;
+	QObject::connect(&watcher, &QFutureWatcher<Result>::progressValueChanged, &progress,
+	                 &QProgressDialog::setValue);
+	QObject::connect(&watcher, &QFutureWatcher<Result>::finished, &progress, &QDialog::accept);
+	QObject::connect(&progress, &QProgressDialog::canceled, &progress, &QDialog::reject);
+	watcher.setFuture(QtConcurrent::run(std::move(work)));
+	if (progress.exec() != QDialog::Accepted || !watcher.isFinished() || watcher.isCanceled()) {
+		watcher.cancel();
+		return std::nullopt;
+	}
+	return watcher.future().takeResult();
+}
+
+static QStringList FindTrophyFiles(const TrophyGame& info) {
+	if (info.base.isEmpty()) {
 		return {};
 	}
 	QStringList files;
 	for (const auto& file: GameContent::ListFiles(
-	         info->basedir, QString::fromLatin1(Common::Trophies::PackageDirectory))) {
+	         info.base, QString::fromLatin1(Common::Trophies::PackageDirectory))) {
 		if (TrophyFilePattern.match(QFileInfo(file).fileName()).hasMatch()) {
 			files.append(file);
 		}
@@ -185,32 +220,24 @@ TrophyViewerDialog::TrophyViewerDialog(QWidget* parent): QDialog(parent) {
 	layout->addWidget(buttons);
 }
 
-bool TrophyViewerDialog::HasTrophyData(const Configuration* info) {
-	return !FindTrophyFiles(info).isEmpty();
-}
-
 namespace {
 
 using Common::Trophies::Progress;
 
-Common::Trophies::UnlockData LoadUnlocks(const Configuration& info,
+Common::Trophies::UnlockData LoadUnlocks(const TrophyGame& info,
                                          const QString& runtime_directory, const QString& file) {
 	const auto label = TrophyFilePattern.match(QFileInfo(file).fileName()).captured(1).toUInt();
 	return Common::Trophies::LoadUnlockData(Common::Trophies::UnlocksPath(
 	    GameContent::ToPath(runtime_directory), info.title_id.toStdString(), info.user_id, label));
 }
 
-Progress GetGameProgress(const Configuration* info, const QString& runtime_directory) {
+Progress GetGameProgress(const TrophyGame& info, const QString& runtime_directory) {
 	Progress result;
-	if (info == nullptr) {
-		return result;
-	}
-	const auto reader = Common::OpenArchive(GameContent::ToPath(info->basedir));
 	for (const auto& file: FindTrophyFiles(info)) {
 		const auto package =
-		    Common::Trophies::LoadPackage(GameContent::ToPath(file), info->console_language);
+		    Common::Trophies::LoadPackage(GameContent::ToPath(file), info.language);
 		const auto progress =
-		    Common::Trophies::GetProgress(package, LoadUnlocks(*info, runtime_directory, file));
+		    Common::Trophies::GetProgress(package, LoadUnlocks(info, runtime_directory, file));
 		result.total += progress.total;
 		result.earned += progress.earned;
 		for (size_t grade = 1; grade < result.total_grade.size(); ++grade) {
@@ -271,9 +298,9 @@ QWidget* MakeGradeCount(QWidget* parent, int grade, int value, int icon_size, in
 	return box;
 }
 
-QPixmap LoadGameArt(const Configuration* game, int height) {
-	QPixmap    art;
-	const auto data = GameContent::ReadFile(game->basedir, QStringLiteral("sce_sys/icon0.png"),
+QImage LoadGameArt(const TrophyGame& game, int height) {
+	QImage art;
+	const auto data = GameContent::ReadFile(game.base, QStringLiteral("sce_sys/icon0.png"),
 	                                        GameContent::MaxImageSize);
 	if (!data.isEmpty() && art.loadFromData(data)) {
 		return art.scaledToHeight(height, Qt::SmoothTransformation);
@@ -300,17 +327,32 @@ void TrophyViewerDialog::ShowOverview(const std::vector<const Configuration*>& g
 	auto* layout = new QVBoxLayout(&dialog);
 
 	struct GameProgress {
-		const Configuration* game;
-		Progress             progress;
+		size_t index;
+		Progress progress;
+		QImage art;
 	};
-	std::vector<GameProgress> trophy_games;
-	Progress                  totals;
-	for (const auto* game: games) {
-		const auto progress = GetGameProgress(game, runtime_directory);
-		if (progress.total == 0) {
-			continue;
-		}
-		trophy_games.push_back({game, progress});
+	std::vector<TrophyGame> snapshots;
+	for (const auto* game: games) snapshots.emplace_back(*game);
+	using Overview = std::vector<GameProgress>;
+	auto result = ReadTrophies<Overview>(parent, static_cast<int>(games.size()),
+	    [snapshots = std::move(snapshots), runtime_directory](QPromise<Overview>& promise) {
+		    Overview rows;
+		    promise.setProgressRange(0, static_cast<int>(snapshots.size()));
+		    for (size_t i = 0; i < snapshots.size(); ++i) {
+			    if (promise.isCanceled()) return;
+			    const auto& game = snapshots[i];
+			    const auto reader = Common::OpenArchive(GameContent::ToPath(game.base));
+			    const auto progress = GetGameProgress(game, runtime_directory);
+			    if (progress.total > 0) rows.push_back({i, progress, LoadGameArt(game, 80)});
+			    promise.setProgressValue(static_cast<int>(i + 1));
+		    }
+		    promise.addResult(std::move(rows));
+	    });
+	if (!result) return;
+	const auto& trophy_games = *result;
+	Progress totals;
+	for (const auto& entry: trophy_games) {
+		const auto& progress = entry.progress;
 		totals.earned += progress.earned;
 		for (size_t grade = 1; grade < totals.earned_grade.size(); ++grade) {
 			totals.earned_grade[grade] += progress.earned_grade[grade];
@@ -337,7 +379,8 @@ void TrophyViewerDialog::ShowOverview(const std::vector<const Configuration*>& g
 	layout->addWidget(list, 1);
 
 	for (size_t index = 0; index < trophy_games.size(); ++index) {
-		const auto& [game, progress] = trophy_games[index];
+		const auto& [game_index, progress, image] = trophy_games[index];
+		const auto* game = games[game_index];
 		auto* item                   = new QListWidgetItem(list);
 		item->setSizeHint(QSize(760, 112));
 		item->setData(Qt::UserRole, static_cast<int>(index));
@@ -348,7 +391,7 @@ void TrophyViewerDialog::ShowOverview(const std::vector<const Configuration*>& g
 		auto* art = new QLabel(row_widget);
 		art->setFixedSize(80, 80);
 		art->setAlignment(Qt::AlignCenter);
-		const auto pixmap = LoadGameArt(game, 80);
+		const auto pixmap = QPixmap::fromImage(image);
 		if (!pixmap.isNull()) {
 			art->setPixmap(pixmap);
 		} else {
@@ -401,10 +444,10 @@ void TrophyViewerDialog::ShowOverview(const std::vector<const Configuration*>& g
 	}
 
 	connect(list, &QListWidget::itemClicked, &dialog,
-	        [&dialog, &trophy_games, &runtime_directory](QListWidgetItem* item) {
+	        [&dialog, &games, &trophy_games, &runtime_directory](QListWidgetItem* item) {
 		        const auto index = item->data(Qt::UserRole).toInt();
 		        if (index >= 0 && static_cast<size_t>(index) < trophy_games.size()) {
-			        ShowForGame(trophy_games[static_cast<size_t>(index)].game, runtime_directory,
+			        ShowForGame(games[trophy_games[static_cast<size_t>(index)].index], runtime_directory,
 			                    &dialog);
 		        }
 	        });
@@ -427,7 +470,7 @@ void TrophyViewerDialog::ShowForGame(const Configuration* info, const QString& r
 
 	QString error;
 	if (!dlg.LoadGame(*info, runtime_directory, error)) {
-		QMessageBox::warning(parent, tr("Trophy Viewer"), error);
+		if (!error.isEmpty()) QMessageBox::information(parent, tr("Trophy Viewer"), error);
 		return;
 	}
 
@@ -436,29 +479,45 @@ void TrophyViewerDialog::ShowForGame(const Configuration* info, const QString& r
 
 bool TrophyViewerDialog::LoadGame(const Configuration& info, const QString& runtime_directory,
                                   QString& error) {
-	const auto reader       = Common::OpenArchive(GameContent::ToPath(info.basedir));
-	const auto trophy_files = FindTrophyFiles(&info);
-	if (trophy_files.isEmpty()) {
+	struct TrophySet {
+		Common::Trophies::Package package;
+		Common::Trophies::UnlockData unlocks;
+	};
+	struct Details {
+		std::vector<TrophySet> sets;
+		QStringList errors;
+		QImage art;
+	};
+	auto data = ReadTrophies<Details>(parentWidget(), 0,
+	    [game = TrophyGame(info), runtime_directory](QPromise<Details>& promise) {
+		    Details details;
+		    const auto reader = Common::OpenArchive(GameContent::ToPath(game.base));
+		    for (const auto& file: FindTrophyFiles(game)) {
+			    if (promise.isCanceled()) return;
+			    auto package = Common::Trophies::LoadPackage(GameContent::ToPath(file), game.language);
+			    if (package.trophies.empty()) {
+				    details.errors.append(tr("Could not read trophy package %1.").arg(QFileInfo(file).fileName()));
+				    continue;
+			    }
+			    details.sets.push_back({std::move(package), LoadUnlocks(game, runtime_directory, file)});
+		    }
+		    if (!details.sets.empty()) details.art = LoadGameArt(game, 56);
+		    promise.addResult(std::move(details));
+	    });
+	if (!data) return false;
+	if (data->sets.empty() && data->errors.isEmpty()) {
 		error = tr("No trophy package found in %1.")
 		            .arg(QString::fromLatin1(Common::Trophies::PackageDirectory));
 		return false;
 	}
-	QStringList errors;
-	for (const auto& file: trophy_files) {
-		auto package =
-		    Common::Trophies::LoadPackage(GameContent::ToPath(file), info.console_language);
-		if (package.trophies.empty()) {
-			errors.append(tr("Could not read trophy package %1.").arg(QFileInfo(file).fileName()));
-			continue;
-		}
-		auto       unlocks     = LoadUnlocks(info, runtime_directory, file);
+	for (auto& [package, unlocks]: data->sets) {
 		const auto counts      = Common::Trophies::GetProgress(package, unlocks);
 		auto*      page        = new QWidget(m_tabs);
 		auto*      page_layout = new QVBoxLayout(page);
 
 		auto* header = new QHBoxLayout;
 		auto* art    = new QLabel(page);
-		if (const auto pixmap = LoadGameArt(&info, 56); !pixmap.isNull()) {
+		if (const auto pixmap = QPixmap::fromImage(data->art); !pixmap.isNull()) {
 			art->setPixmap(pixmap);
 			header->addWidget(art);
 		}
@@ -566,7 +625,7 @@ bool TrophyViewerDialog::LoadGame(const Configuration& info, const QString& runt
 	}
 	m_tabs->tabBar()->setVisible(m_tabs->count() > 1);
 	if (m_tabs->count() == 0) {
-		error = errors.join(QLatin1Char('\n'));
+		error = data->errors.join(QLatin1Char('\n'));
 		return false;
 	}
 	return true;

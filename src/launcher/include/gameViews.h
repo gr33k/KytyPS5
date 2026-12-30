@@ -4,6 +4,9 @@
 #include "gameContent.h"
 
 #include <QGuiApplication>
+#include <QFutureWatcher>
+#include <QTimer>
+#include <QtConcurrentRun>
 #include <QIcon>
 #include <QListView>
 #include <QPaintEvent>
@@ -36,12 +39,24 @@ public:
 		}
 		m_path   = key;
 		m_source = QPixmap();
-		if (!key.isEmpty()) {
-			m_source.loadFromData(GameContent::ReadFile(key, QStringLiteral("sce_sys/pic0.png"),
-			                                            GameContent::MaxImageSize));
-		}
 		UpdateScaledBackground();
 		update();
+		if (key.isEmpty()) return;
+		QTimer::singleShot(100, this, [this, key]() {
+			if (key != m_path) return;
+			auto* watcher = new QFutureWatcher<QImage>(this);
+			connect(watcher, &QFutureWatcher<QImage>::finished, this, [this, key, watcher]() {
+				watcher->deleteLater();
+				if (key != m_path) return;
+				m_source = QPixmap::fromImage(watcher->result());
+				UpdateScaledBackground();
+				update();
+			});
+			watcher->setFuture(QtConcurrent::run([key]() {
+				return QImage::fromData(GameContent::ReadFile(
+				    key, QStringLiteral("sce_sys/pic0.png"), GameContent::MaxImageSize));
+			}));
+		});
 	}
 
 protected:

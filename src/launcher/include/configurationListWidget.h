@@ -9,7 +9,10 @@
 #include <QWidget>
 
 #include <memory>
+#include <vector>
+#include <QFutureWatcher>
 
+struct LibraryEntry;
 class ConfigurationItem;
 class CompatibilityDatabase;
 class ControllerPreview;
@@ -62,6 +65,7 @@ signals:
 
 	void Run(const QString& activity = {});
 	void Select();
+	void Scanning(bool active);
 	void PreviewControllerColor(const QString& color);
 
 public slots:
@@ -82,6 +86,8 @@ public slots:
 	void EditPatches();
 
 private:
+	void FinishScan();
+	QFutureWatcher<std::vector<LibraryEntry>>* m_scan = nullptr;
 	void               SelectItem(QTreeWidgetItem* witem);
 	void               ShowContextMenu(QTreeWidgetItem* witem);
 	void               ApplyCompatibility();

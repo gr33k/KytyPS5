@@ -221,10 +221,16 @@ void ConfigurationItem::Update(bool reload_icon) {
 	}
 
 	if (reload_icon) {
-		const auto icon_data = GameContent::ReadFile(
-		    m_info->basedir, QStringLiteral("sce_sys/icon0.png"), GameContent::MaxImageSize);
-		QPixmap icon;
-		m_icon = !icon_data.isEmpty() && icon.loadFromData(icon_data) ? QIcon(icon) : QIcon {};
+		auto* watcher = new QFutureWatcher<QImage>(this);
+		connect(watcher, &QFutureWatcher<QImage>::finished, this, [this, watcher]() {
+			watcher->deleteLater();
+			m_icon = QIcon(QPixmap::fromImage(watcher->result()));
+			UpdateIcon();
+		});
+		watcher->setFuture(QtConcurrent::run([base = m_info->basedir]() {
+			return QImage::fromData(GameContent::ReadFile(
+			    base, QStringLiteral("sce_sys/icon0.png"), GameContent::MaxImageSize));
+		}));
 	}
 	UpdateIcon();
 	UpdateStatusIndicator();
