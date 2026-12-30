@@ -2564,9 +2564,13 @@ void TestNetCtlHostIpv4() {
 }
 #endif
 
+// Each registration needs a distinct function address even with identical
+// code folding enabled. Verify that each callback receives its own context.
+static std::array<std::array<int, 3>, 4> events {};
 template <int Mode>
 void KYTY_SYSV_ABI RecordNpState(int user_id, uint32_t state, void* arg) {
-  auto& event = *static_cast<std::array<int, 3>*>(arg);
+  auto& event = events[Mode];
+  Check(arg == &event, "NP callback context matches its registration");
   ++event[0];
   event[1] = user_id;
   event[2] = static_cast<int>(state);
@@ -2620,7 +2624,6 @@ void TestNpEmulation() {
   options.printf_direction = Config::LogDirection::Silent;
   Check(!options.network_connected && !options.psn_emulation_enabled,
         "host networking and PSN emulation both require explicit opt-in");
-  static std::array<std::array<int, 3>, 4> events {};
   const std::array<NpStateCallbackA, 4> callbacks {
       RecordNpState<0>, RecordNpState<1>, RecordNpState<2>, RecordNpState<3>};
   int mode = 0;
