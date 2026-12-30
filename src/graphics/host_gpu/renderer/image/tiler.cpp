@@ -270,6 +270,9 @@ void TileManager::Record(vk::Buffer source, uint64_t source_offset, uint64_t sou
 	barriers[0].offset              = source_offset;
 	barriers[0].size                = source_capacity;
 	barriers[1]                     = barriers[0];
+	// Scratch buffers are reused across detile, upload and readback operations.
+	// Include previous readers as well as writers before overwriting their bytes.
+	barriers[1].srcAccessMask |= vk::AccessFlagBits::eMemoryRead;
 	barriers[1].dstAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite;
 	barriers[1].buffer        = target;
 	barriers[1].offset        = target_offset;
