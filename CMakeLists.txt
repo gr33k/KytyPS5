@@ -138,7 +138,7 @@ if (KYTY_LINKER STREQUAL LD AND NOT LINUX)
 	set(KYTY_LD_OPTIONS "-Wl,--image-base=0x100000000000")
 endif()
 
-project(Kyty${KYTY_PROJECT_NAME}${CMAKE_BUILD_TYPE}${KYTY_COMPILER} VERSION 0.3.0)
+project(Kyty${KYTY_PROJECT_NAME}${CMAKE_BUILD_TYPE}${KYTY_COMPILER} VERSION 0.4.0)
 
 include_directories(
 	${KYTY_THIRD_PARTY_DIR}/gtest/include
@@ -1042,6 +1042,17 @@ endif()
 
 add_executable(kyty_emulator "${KYTY_SOURCE_DIR}/main.cpp"
 	$<IF:$<BOOL:${WIN32}>,src/emulator.rc,>)
+
+# Independent file-to-file utility. Do not link it into the emulator.
+add_executable(naps_extract tools/naps/extract.cpp)
+add_dependencies(kyty_emulator naps_extract)
+if(APPLE AND KYTY_BUILD_LAUNCHER)
+	install(TARGETS naps_extract DESTINATION "KytyPS5.app/Contents/MacOS")
+else()
+	install(TARGETS naps_extract RUNTIME DESTINATION .)
+endif()
+install(FILES LICENSE LICENSES/Kyty-MIT.txt LICENSES/GPL-3.0.txt tools/naps/NOTICE.md DESTINATION licenses)
+install(FILES tools/naps/extract.cpp DESTINATION licenses/naps-source)
 
 set(KYTY_TROPHY_UNLOCK_SOUND "${CMAKE_CURRENT_SOURCE_DIR}/assets/sounds/trophy-unlock.wav")
 add_custom_target(kyty_trophy_sound

@@ -10,6 +10,7 @@ QString Diagnosis(const QString& log);
 QJsonArray Devices();
 QJsonObject Check(const QString& game, int gpu, const QString& executable = {});
 QString SavePath(const QString& root, const QString& title);
+QStringList SaveFolders(const QString& root, const QString& title);
 QString BackupPath(const QString& root, const QString& title);
 QStringList Snapshots(const QString& root, const QString& title);
 QString Backup(const QString& root, const QString& title, QString* created = nullptr);

@@ -2,7 +2,7 @@
 #
 # Parses PS4/PS5 .pkg package containers and PFS filesystem images.
 # Ported from KytyPlus (Coder787-source/KytyPlus, GPL-2.0) for use in this
-# MIT-licensed fork. Does NOT distribute or include any Sony copyrighted
+# GPL-2.0-only fork. Does NOT distribute or include any Sony copyrighted
 # material, decryption keys, or DRM circumvention tools. Only pre-decrypted
 # (plaintext/debug) packages are supported.
 

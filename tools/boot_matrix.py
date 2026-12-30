@@ -29,7 +29,7 @@ def main():
         if len(matches) != 1:
             result = {"title": title, "ok": False, "error": "Missing or ambiguous title"}
         else:
-            result = request(args.hub, "boot", game=matches[0]["game"], gpu=args.gpu,
+            result = request(args.hub, "boot", game=matches[0]["game"], title=title, gpu=args.gpu,
                              seconds=args.seconds, shaderValidation=args.shader_validation)
         print(json.dumps(result), flush=True)
         if not result.get("ok"):

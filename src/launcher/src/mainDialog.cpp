@@ -1191,7 +1191,7 @@ void MainDialogPrivate::Run(const QString& activity) {
 	task.setFuture(QtConcurrent::run([base = info->basedir, elf = info->elf, gpu = info->gpu_index]() {
 		auto report = Launch::Check(base, gpu, elf);
 		if (report["ok"].toBool()) {
-			const auto error = Launch::Backup(Launch::Runtime(), report["title"].toString());
+			const auto error = Launch::Backup(Launch::Runtime(), report["saveTitle"].toString());
 			if (!error.isEmpty()) report["errors"] = QJsonArray{error};
 		}
 		return report;

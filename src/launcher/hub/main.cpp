@@ -19,7 +19,13 @@ int Fail(const QString& message) {
 	return 2;
 }
 
-bool Track(const QString& root, const QString& key, QJsonObject& report) {
+bool Track(const QString& root, const QString& game, const QJsonObject& request, QJsonObject& report) {
+	const auto key = game + "|" + QString::number(request["gpu"].toInt(-1)) +
+	                 "|" + QString::number(request["seconds"].toInt(30)) +
+	                 "|" + QString::number(request["shaderValidation"].toBool()) +
+	                 "|" + QString::number(request["fullscreen"].toBool());
+	report["emulatorModified"] = QFileInfo(Launch::Emulator(root)).lastModified().toUTC().toString(Qt::ISODate);
+	if (!QDir().mkpath(root + "/_BootTests")) return false;
 	const auto path = root + "/_BootTests/history.jsonl";
 	QFile history(path);
 	if (!history.open(QIODevice::ReadWrite | QIODevice::Append)) return false;
@@ -50,7 +56,7 @@ int Run(const QJsonObject& request, const QJsonObject& check, const QString& gam
 	QTemporaryDir sandbox(test ? logs + "/run-XXXXXX" : QDir::tempPath() + "/kyty-XXXXXX");
 	if (test && !sandbox.isValid()) return Fail("Cannot create isolated boot directory");
 	if (!test) {
-		const auto error = Launch::Backup(root, title);
+		const auto error = Launch::Backup(root, check["saveTitle"].toString());
 		if (!error.isEmpty()) return Fail(error);
 	}
 	QStringList args{"--game", game};
@@ -70,7 +76,7 @@ int Run(const QJsonObject& request, const QJsonObject& check, const QString& gam
 	LibraryDatabase db;
 	if (!test && !db.Open(QCoreApplication::applicationDirPath() + "/KytyLibrary.sqlite"))
 		Send("warning", {{"message","Play history unavailable"}});
-	Send("started", {{"title", title}, {"session", session}, {"pid", process.processId()}, {"log", logPath}});
+	Send("started", {{"title", title}, {"saveTitle", check["saveTitle"]}, {"session", session}, {"pid", process.processId()}, {"log", logPath}});
 	QFile log(logPath);
 	QByteArray tail;
 	bool graphics = false, presented = false, guestFlip = false, timedOut = false, depthFallback = false;
@@ -80,12 +86,13 @@ int Run(const QJsonObject& request, const QJsonObject& check, const QString& gam
 		while (true) {
 			const auto bytes = log.read(65536);
 			if (bytes.isEmpty()) break;
+			const QByteArray retry("pipeline retry (uncached");
+			retries += (tail.right(retry.size() - 1) + bytes).count(retry);
 			tail = tail.right(65536) + bytes;
 			graphics |= tail.contains("Initialized: Graphics");
 			presented |= tail.contains("KYTY_FIRST_PRESENT");
 			guestFlip |= tail.contains("KYTY_GUEST_FLIP");
 			depthFallback |= tail.contains("adopting the pipeline without depth");
-			retries += bytes.count("pipeline retry (uncached");
 		}
 	};
 	qint64 nextCheckpoint = 30000;
@@ -116,11 +123,8 @@ int Run(const QJsonObject& request, const QJsonObject& check, const QString& gam
 	    {"graphics", graphics}, {"presented", presented}, {"guestFlip", guestFlip}, {"depthFallback", depthFallback},
 	    {"pipelineRetries", retries}, {"log", logPath}, {"advice", failed ? Launch::Diagnosis(QString::fromUtf8(tail)) : QString()}};
 	if (test) {
-		const auto key = game + "|" + QString::number(gpu) + "|" + QString::number(seconds) +
-		                 "|" + QString::number(request["shaderValidation"].toBool()) +
-		                 "|" + QString::number(request["fullscreen"].toBool());
-		report["emulatorModified"] = QFileInfo(Launch::Emulator(root)).lastModified().toUTC().toString(Qt::ISODate);
-		if (!Track(root, key, report)) return Fail("Could not save boot history");
+		if (!failed && !ok) report["advice"] = "No game frame observed. Increase the time limit and check the log for startup errors.";
+		if (!Track(root, game, request, report)) return Fail("Could not save boot history");
 	}
 	Send("finished", report);
 	return ok ? 0 : 3;
@@ -174,6 +178,7 @@ int main(int argc, char** argv) {
 		}
 		if (!error.isEmpty()) return Fail(error);
 		Send("saves", {{"path", Launch::SavePath(root, title)}, {"created", created},
+		               {"folders", QJsonArray::fromStringList(Launch::SaveFolders(root, title))},
 		               {"snapshots", QJsonArray::fromStringList(Launch::Snapshots(root, title))}});
 		return 0;
 	}
@@ -182,12 +187,35 @@ int main(int argc, char** argv) {
 		if (request.contains(key) && !request[key].isBool()) return Fail(QString(key) + " must be boolean");
 	}
 	if (request.contains("gpu") && request["gpu"].toInt(-2) < -1) return Fail("Expected gpu index or -1");
-	if (cmd == "boot" && request.contains("seconds") && request["seconds"].toInt(0) <= 0)
-		return Fail("seconds must be a positive integer");
-	const auto path = request["game"].toString();
+	if (cmd == "boot" && (request["seconds"].toInt(30) > 600 ||
+	    (request.contains("seconds") && request["seconds"].toInt(0) <= 0)))
+		return Fail("seconds must be between 1 and 600");
+	auto path = request["game"].toString();
+	const auto wanted = request["title"].toString();
+	if (!request.contains("game") && !wanted.isEmpty()) {
+		const auto dir = app.applicationDirPath();
+		LibraryDatabase db;
+		if (!db.Open(dir + "/KytyLibrary.sqlite")) return Fail("Cannot read library database");
+		QSettings settings(dir + "/Kyty.ini", QSettings::IniFormat);
+		for (const auto& e : db.Load(settings.value("Launcher/game_dirs").toStringList())) {
+			if (e.metadata.title_id != wanted) continue;
+			if (!path.isEmpty()) return Fail("Ambiguous title; supply an absolute game path");
+			path = e.base;
+		}
+		if (path.isEmpty()) return Fail("Title unavailable; refresh the portable library");
+	}
 	if (!QDir::isAbsolutePath(path)) return Fail("game must be an absolute directory or archive path");
 	const auto game = QDir::cleanPath(QDir::fromNativeSeparators(path));
-	const auto report = Launch::Check(game, request["gpu"].toInt(-1));
+	auto report = Launch::Check(game, request["gpu"].toInt(-1));
+	if (!wanted.isEmpty() && report["ok"].toBool() && report["title"].toString() != wanted) {
+		report["ok"] = false;
+		report["errors"] = QJsonArray{"Game metadata changed. Refresh the library and verify the title."};
+	}
+	if (cmd == "boot" && !report["ok"].toBool()) {
+		report["outcome"] = "preflight-failed";
+		report["advice"] = report["errors"].toVariant().toStringList().join("\n");
+		if (!Track(root, game, request, report)) return Fail("Could not save boot history");
+	}
 	Send("check", report);
 	if (!report["ok"].toBool()) return 2;
 	if (cmd == "check") return 0;

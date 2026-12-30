@@ -29,6 +29,9 @@ private slots:
 		};
 		write(primary + "/slot/世界.dat", "old");
 		write(guest + "/profile", "guest");
+		write(root + "/_SaveData/[users]/1200/PPSA99999/profile", "unrelated");
+		QCOMPARE(Launch::SaveFolders(root, title), (QStringList{primary, guest}));
+		QVERIFY(Launch::SaveFolders(root, "../unsafe").isEmpty());
 		QString snapshot;
 		QVERIFY(Launch::Backup(root, title, &snapshot).isEmpty());
 		QVERIFY(!snapshot.isEmpty());
@@ -49,6 +52,8 @@ private slots:
 	}
 	void failures() {
 		QVERIFY(Launch::Diagnosis("Graphics pipeline creation failed: result=eErrorUnknown").contains("shader"));
+		QVERIFY(Launch::Diagnosis("Graphics pipeline creation failed: result=-13 vs=0xA ps=0xB depth=130").contains("vs=0xA ps=0xB"));
+		QVERIFY(Launch::Diagnosis("Compute pipeline creation failed: result=-13 cs=0xC wave=64").contains("cs=0xC"));
 		QVERIFY(Launch::Diagnosis("elf is not valid").contains("executable"));
 		QVERIFY(Launch::Diagnosis("eErrorDeviceLost").contains("Vulkan"));
 		QVERIFY(Launch::Diagnosis("Initialized: Graphics").isEmpty());

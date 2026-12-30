@@ -1516,7 +1516,12 @@ void ConfigurationListWidget::SmartCheck() {
 void ConfigurationListWidget::ManageSaves() {
 	if (!m_selected_item) return;
 	const auto& info = m_selected_item->GetInfo();
-	const auto title = info.title_id.isEmpty() ? QStringLiteral("UNKNOWN") : info.title_id;
+	auto title = info.title_id.isEmpty() ? QStringLiteral("UNKNOWN") : info.title_id;
+	if (!m_selected_item->Offline()) {
+		const auto metadata = QJsonDocument::fromJson(GameContent::ReadFile(
+		    info.basedir, "sce_sys/param.json", GameContent::MaxMetadataSize)).object();
+		if (!metadata.isEmpty() && metadata["titleId"].toString().isEmpty()) title = "UNKNOWN";
+	}
 	const auto root = Launch::Runtime();
 	QLockFile lock(root + "/.kyty-session.lock");
 	if (!lock.tryLock() || Launch::SavePath(root, title).isEmpty()) {
@@ -1529,9 +1534,15 @@ void ConfigurationListWidget::ManageSaves() {
 	auto* layout = new QVBoxLayout(&dialog);
 	layout->setContentsMargins(18, 18, 18, 18);
 	layout->setSpacing(12);
-	const auto path = Launch::SavePath(root, title);
-	auto* folder = new QLineEdit(QDir::toNativeSeparators(path));
-	folder->setReadOnly(true);
+	if (title == "UNKNOWN") {
+		auto* warning = new QLabel(tr("Shared saves: restoring this folder may affect other games without a title ID."));
+		warning->setWordWrap(true);
+		layout->addWidget(warning);
+	}
+	auto* folder = new QComboBox;
+	folder->setAccessibleName(tr("Save folder"));
+	folder->setMinimumContentsLength(30);
+	folder->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
 	layout->addWidget(folder);
 	layout->addWidget(new QLabel(tr("Backups · newest first (UTC)")));
 	auto* list = new QListWidget;
@@ -1554,13 +1565,23 @@ void ConfigurationListWidget::ManageSaves() {
 		}
 		if (list->count()) list->setCurrentRow(0);
 		restore->setEnabled(list->count() > 0);
-		browse->setEnabled(QDir(path).exists() || QDir(root + "/_SaveData/[users]").exists());
+		const auto previous = folder->currentData().toString();
+		folder->clear();
+		for (const auto& dir : Launch::SaveFolders(root, title))
+			folder->addItem(QDir::toNativeSeparators(dir), dir);
+		folder->setPlaceholderText(tr("No saves for this game"));
+		folder->setCurrentIndex(folder->count() ? qMax(0, folder->findData(previous)) : -1);
+		folder->setEnabled(folder->count() > 0);
+		browse->setEnabled(folder->count() > 0);
 		status->setText(list->count() ? tr("A verified backup is made before every launch and restore.") :
 		                                tr("No backups yet. Existing saves are backed up automatically before launch."));
 	};
 	connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
 	connect(browse, &QPushButton::clicked, &dialog, [&]() {
-		QDesktopServices::openUrl(QUrl::fromLocalFile(QDir(path).exists() ? path : root + "/_SaveData/[users]"));
+		const auto dir = folder->currentData().toString();
+		if (!Launch::SaveFolders(root, title).contains(dir) ||
+		    !QDesktopServices::openUrl(QUrl::fromLocalFile(dir)))
+			status->setText(tr("Could not open this save folder. Check the drive and permissions."));
 	});
 	const auto perform = [&](QString id) {
 		QProgressDialog busy(tr("Copying and verifying saves…"), {}, 0, 0, &dialog);

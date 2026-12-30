@@ -57,6 +57,19 @@ QString SavePath(const QString& root, const QString& title) {
 QString BackupPath(const QString& root, const QString& title) {
 	return Valid(title) ? root + "/_SaveBackups/" + title : QString();
 }
+QStringList SaveFolders(const QString& root, const QString& title) {
+	if (!Safe(root, title)) return {};
+	QStringList folders;
+	const auto main = SavePath(root, title);
+	if (QFileInfo(main).isDir()) folders << main;
+	QDir users(root + "/_SaveData/[users]");
+	for (const auto& user : users.entryList(QDir::Dirs | QDir::Hidden | QDir::NoDotAndDotDot)) {
+		if (user == "main") continue;
+		const auto path = Slot(root, title, user);
+		if (!path.isEmpty() && QFileInfo(path).isDir()) folders << path;
+	}
+	return folders;
+}
 QStringList Snapshots(const QString& root, const QString& title) {
 	QStringList result;
 	if (!Safe(root, title)) return result;
@@ -72,7 +85,7 @@ QString Backup(const QString& root, const QString& title, QString* created) {
 	if (!Safe(root, title)) return "Unsafe save location or invalid title ID.";
 	const auto users = root + "/_SaveData/[users]";
 	QStringList slotsToCopy{"main"};
-	for (const auto& user : QDir(users).entryList(QDir::Dirs | QDir::NoDotAndDotDot)) {
+	for (const auto& user : QDir(users).entryList(QDir::Dirs | QDir::Hidden | QDir::NoDotAndDotDot)) {
 		if (user != "main") slotsToCopy << user;
 	}
 	QMap<QString, QString> paths;

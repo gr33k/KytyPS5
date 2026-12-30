@@ -25,8 +25,14 @@ QString Diagnosis(const QString& log) {
 		return "The Vulkan device stopped responding. Check the graphics driver and retry at native resolution.";
 	if (log.contains("Could not find suitable device") || log.contains("Could not load Vulkan"))
 		return "Run Smart Launch, check Vulkan support and select an available GPU in Game Settings.";
-	if (log.contains("pipeline creation failed", Qt::CaseInsensitive) || log.contains("pipeline.pipeline == nullptr"))
-		return "The Vulkan driver rejected a shader pipeline. Try another GPU or driver and attach the log with the shader IDs.";
+	if (log.contains("pipeline creation failed", Qt::CaseInsensitive) || log.contains("pipeline.pipeline == nullptr")) {
+		QString advice = "The Vulkan driver rejected a shader pipeline. Try another GPU or driver and attach the log with the shader IDs.";
+		static const QRegularExpression stages(
+		    "pipeline creation failed: result=-?\\d+ ((?:vs=0x[0-9A-Fa-f]+ ps=|cs=)0x[0-9A-Fa-f]+)");
+		const auto match = stages.match(log);
+		if (match.hasMatch()) advice += "\n" + match.captured(1);
+		return advice;
+	}
 	if (log.contains("SPIR-V", Qt::CaseInsensitive) || log.contains("shader compilation failed", Qt::CaseInsensitive))
 		return "Shader compilation failed. Enable shader validation and include the shader log in a compatibility report.";
 	if (log.contains("not implemented", Qt::CaseInsensitive))
@@ -57,12 +63,14 @@ QJsonArray Devices() {
 	LOAD(vkDestroyInstance);
 	LOAD(vkEnumeratePhysicalDevices);
 	LOAD(vkGetPhysicalDeviceProperties);
+	LOAD(vkGetPhysicalDeviceFormatProperties);
 	LOAD(vkGetPhysicalDeviceFeatures2);
 	LOAD(vkGetPhysicalDeviceQueueFamilyProperties);
 	LOAD(vkEnumerateDeviceExtensionProperties);
 #undef LOAD
 	const auto cleanup = qScopeGuard([&] { if (vkDestroyInstance) vkDestroyInstance(instance, nullptr); });
 	if (!vkEnumeratePhysicalDevices || !vkGetPhysicalDeviceProperties || !vkGetPhysicalDeviceFeatures2 ||
+	    !vkGetPhysicalDeviceFormatProperties ||
 	    !vkGetPhysicalDeviceQueueFamilyProperties || !vkEnumerateDeviceExtensionProperties) return result;
 	uint32_t count = 0;
 	if (vkEnumeratePhysicalDevices(instance, &count, nullptr) != VK_SUCCESS) return result;
@@ -74,6 +82,26 @@ QJsonArray Devices() {
 		vkGetPhysicalDeviceProperties(device, &props);
 		QStringList missing, limitations;
 		if (props.apiVersion < VK_API_VERSION_1_3) missing << "Vulkan 1.3";
+		if (props.limits.maxSamplerAnisotropy < 16.0f) missing << "16x sampler anisotropy";
+		// Mirror VulkanFindPhysicalDevice, including its sRGB-to-UNORM storage fallback.
+		const auto supports = [&](VkFormat format, VkFormatFeatureFlags flags) {
+			VkFormatProperties formats{};
+			vkGetPhysicalDeviceFormatProperties(device, format, &formats);
+			return (formats.optimalTilingFeatures & flags) == flags;
+		};
+		constexpr auto texture = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+		constexpr auto storage = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+		for (auto format : {VK_FORMAT_D32_SFLOAT, VK_FORMAT_D32_SFLOAT_S8_UINT, VK_FORMAT_D16_UNORM}) {
+			if (!supports(format, VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT))
+				missing << QString("depth attachment (VkFormat %1)").arg(int(format));
+		}
+		for (auto format : {VK_FORMAT_BC3_SRGB_BLOCK, VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_R8_UNORM, VK_FORMAT_R8G8_UNORM}) {
+			if (!supports(format, texture)) missing << QString("sampled texture (VkFormat %1)").arg(int(format));
+		}
+		if (!supports(VK_FORMAT_R8G8B8A8_SRGB, storage) && !supports(VK_FORMAT_R8G8B8A8_UNORM, storage))
+			missing << "RGBA8 storage image";
+		if (!supports(VK_FORMAT_B8G8R8A8_SRGB, storage) && !supports(VK_FORMAT_B8G8R8A8_UNORM, storage))
+			missing << "BGRA8 storage image";
 		uint32_t n = 0;
 		vkGetPhysicalDeviceQueueFamilyProperties(device, &n, nullptr);
 		std::vector<VkQueueFamilyProperties> queues(n);
@@ -133,6 +161,7 @@ QJsonArray Devices() {
 			NEED(f, shaderStorageImageWriteWithoutFormat); NEED(f, shaderImageGatherExtended);
 			NEED(f, shaderResourceMinLod); NEED(f, independentBlend); NEED(f, tessellationShader);
 			NEED(f, drawIndirectFirstInstance); NEED(f, multiDrawIndirect);
+			NEED(f, shaderInt64); NEED(f, vertexPipelineStoresAndAtomics); NEED(f, dualSrcBlend);
 #undef NEED
 		}
 		result.append(QJsonObject{{"index", int(i)}, {"name", QString::fromUtf8(props.deviceName)},
@@ -161,17 +190,25 @@ QJsonObject Check(const QString& game, int gpu, const QString& executable) {
 		if (!bin.open(QIODevice::ReadOnly)) errors << "Cannot read " + file + ". Check permissions.";
 		else {
 			const auto magic = bin.read(4);
-			if (bin.size() < 64 || (magic != QByteArray::fromHex("7f454c46") && magic != QByteArray::fromHex("4f153d1d")))
+			// Raw ELF and both SELF signatures accepted by src/loader/elf.cpp.
+			if (bin.size() < 64 || (magic != QByteArray::fromHex("7f454c46") &&
+			    magic != QByteArray::fromHex("4f153d1d") && magic != QByteArray::fromHex("5414f5ee")))
 				errors << "Invalid or truncated " + file + ". Verify the game dump before launching.";
 		}
 	}
 	const auto metadata = QJsonDocument::fromJson(GameContent::ReadFile(game, "sce_sys/param.json", GameContent::MaxMetadataSize)).object();
-	auto title = metadata["titleId"].toString().trimmed();
-	if (title.isEmpty()) title = metadata["contentId"].toString().mid(7, 9);
-	if (metadata.isEmpty() || title.isEmpty()) warnings << "Missing or invalid sce_sys/param.json. Check game metadata; saves may use UNKNOWN.";
-	if (title.isEmpty()) title = "UNKNOWN";
+	auto title = metadata["titleId"].toString();
+	// libSaveData reads TITLE_ID only. A content ID can identify a game but
+	// must never redirect the automatic backup away from its actual saves.
+	const auto saveTitle = title.isEmpty() ? QStringLiteral("UNKNOWN") : title;
+	if (title.isEmpty()) {
+		warnings << "Missing titleId in sce_sys/param.json. Verify metadata; saves share the UNKNOWN folder.";
+		const auto content = metadata["contentId"].toString();
+		title = content.size() == 36 && content[6] == '-' && content[16] == '_'
+		            ? content.mid(7, 9) : saveTitle;
+	}
 	if (SavePath(Runtime(), title).isEmpty()) errors << "Invalid title ID. Check sce_sys/param.json.";
-	return {{"ok", errors.isEmpty()}, {"title", title}, {"devices", devices},
+	return {{"ok", errors.isEmpty()}, {"title", title}, {"saveTitle", saveTitle}, {"devices", devices},
 	        {"errors", QJsonArray::fromStringList(errors)}, {"warnings", QJsonArray::fromStringList(warnings)}};
 }
 }
