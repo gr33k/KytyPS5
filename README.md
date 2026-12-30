@@ -3,7 +3,7 @@
 </p>
 <h1 align="center">KytyPS5</h1>
 <p align="center">
-  Experimental PlayStation 5 emulator · <strong>gr33k's fork</strong><br>
+  Experimental PlayStation 5 emulator · <strong>Gr33k's fork</strong><br>
   <a href="https://github.com/gr33k/KytyPS5/releases/download/v0.4.0/KytyPS5-0.4.0-Windows-x64.zip"><img src="https://img.shields.io/badge/Download_0.4.0-Windows_x64-1265d9?style=for-the-badge" alt="Download 0.4.0 for Windows x64"></a>
 </p>
 <p align="center">
