@@ -1,4 +1,6 @@
 #include "configurationItem.h"
+#include "libraryDatabase.h"
+#include <QBuffer>
 
 #include "configuration.h"
 #include "gameContent.h"
@@ -121,8 +123,9 @@ void MakeTransparent(QWidget* widget) {
 
 } // namespace
 
-ConfigurationItem::ConfigurationItem(std::unique_ptr<Configuration> info, QTreeWidget* parent)
-    : QTreeWidgetItem(parent), m_info(std::move(info)) {
+ConfigurationItem::ConfigurationItem(std::unique_ptr<Configuration> info, QTreeWidget* parent,
+                                     LibraryDatabase* db, qint64 stamp, bool offline, bool refresh)
+    : QTreeWidgetItem(parent), m_info(std::move(info)), m_db(db), m_stamp(stamp), m_offline(offline) {
 	setSizeHint(NameColumn, QSize(0, 72));
 
 	m_status_widget = new QWidget(parent);
@@ -161,13 +164,17 @@ ConfigurationItem::ConfigurationItem(std::unique_ptr<Configuration> info, QTreeW
 	Update(true);
 	SetRunning(false);
 
-	setData(SizeColumn, Qt::UserRole, qint64(-1));
-	setText(SizeColumn, QStringLiteral("\u2014"));
+	const auto cached = m_db->Size(m_info->game_path);
+	setData(SizeColumn, Qt::UserRole, cached);
+	setText(SizeColumn, cached < 0 ? QStringLiteral("\u2014") :
+	        QLocale().formattedDataSize(cached, 2, QLocale::DataSizeTraditionalFormat));
+	if (offline || (cached >= 0 && !refresh)) return;
 	auto* watcher = new QFutureWatcher<qint64>(this);
 	connect(watcher, &QFutureWatcher<qint64>::finished, this, [this, watcher]() {
 		const auto bytes = watcher->result();
 		setData(SizeColumn, Qt::UserRole, bytes);
 		if (bytes >= 0) {
+			m_db->SetSize(m_info->game_path, bytes);
 			setText(SizeColumn,
 			        QLocale().formattedDataSize(bytes, 2, QLocale::DataSizeTraditionalFormat));
 		}
@@ -229,14 +236,22 @@ void ConfigurationItem::Update(bool reload_icon) {
 	}
 
 	if (reload_icon) {
-		auto* watcher = new QFutureWatcher<QImage>(this);
-		connect(watcher, &QFutureWatcher<QImage>::finished, this, [this, watcher]() {
+		using Artwork = QPair<QImage, QByteArray>;
+		auto* watcher = new QFutureWatcher<Artwork>(this);
+		connect(watcher, &QFutureWatcher<Artwork>::finished, this, [this, watcher]() {
 			watcher->deleteLater();
-			const auto image = watcher->result();
+			const auto [image, encoded] = watcher->result();
+			if (!encoded.isEmpty()) m_db->SetCover(m_info->game_path, m_stamp, encoded);
 			m_icon = image.isNull() ? QIcon() : QIcon(QPixmap::fromImage(image));
 			UpdateIcon();
 		});
-		watcher->setFuture(QtConcurrent::run([base = m_info->basedir]() {
+		const auto cached = m_db->Cover(m_info->game_path, m_stamp);
+		watcher->setFuture(QtConcurrent::run([base = m_info->basedir, cached, offline = m_offline]() -> Artwork {
+			if (!cached.isEmpty()) {
+				auto image = QImage::fromData(cached);
+				if (!image.isNull()) return {image, {}};
+			}
+			if (offline) return {};
 			auto image = QImage::fromData(GameContent::ReadFile(
 			    base, QStringLiteral("sce_sys/icon0.png"), GameContent::MaxImageSize));
 			if (image.isNull()) {
@@ -248,7 +263,11 @@ void ConfigurationItem::Update(bool reload_icon) {
 					            .scaledToWidth(512, Qt::SmoothTransformation);
 				}
 			}
-			return image;
+			QByteArray bytes;
+			QBuffer out(&bytes);
+			out.open(QIODevice::WriteOnly);
+			if (!image.isNull()) image.save(&out, image.hasAlphaChannel() ? "PNG" : "JPG", 94);
+			return {image, bytes};
 		}));
 	}
 	UpdateIcon();

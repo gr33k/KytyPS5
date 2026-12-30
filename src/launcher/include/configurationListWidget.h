@@ -2,6 +2,7 @@
 #define CONFIGURATION_LIST_WIDGET_H
 
 #include "configuration.h"
+#include "libraryDatabase.h"
 
 #include <QMap>
 #include <QString>
@@ -47,6 +48,9 @@ public:
 
 	bool EnsureGameDirectory();
 	void ScanGameDirectory();
+	void ShowDetails();
+	void ContinuePlaying();
+	LibraryDatabase& Database() { return m_database; }
 	QLineEdit* SearchField() const { return m_search; }
 	[[nodiscard]] QStringList GetGameDirectories() const { return m_game_dirs; }
 	void AddGameDirectory(const QString& directory);
@@ -90,6 +94,10 @@ public slots:
 
 private:
 	void FinishScan();
+	void ApplyLibrary(const std::vector<LibraryEntry>& entries, bool refresh);
+	LibraryDatabase m_database;
+	std::vector<LibraryEntry> m_snapshot;
+	bool m_initial_scan = true;
 	void RefreshFlow();
 	CoverFlow* m_flow = nullptr;
 	quint64 m_flow_generation = 0;

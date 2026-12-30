@@ -14,9 +14,12 @@ class QTreeWidget;
 class QWidget;
 
 class Configuration;
+class LibraryDatabase;
 class ConfigurationItem: public QObject, public QTreeWidgetItem {
 public:
-	explicit ConfigurationItem(std::unique_ptr<Configuration> info, QTreeWidget* parent);
+	ConfigurationItem(std::unique_ptr<Configuration> info, QTreeWidget* parent,
+	                  LibraryDatabase* db, qint64 stamp, bool offline, bool refresh);
+	bool Offline() const { return m_offline; }
 	~ConfigurationItem() override;
 
 	void Update(bool reload_icon = false);
@@ -36,6 +39,9 @@ private:
 	void UpdateStatusIndicator();
 
 	std::unique_ptr<Configuration> m_info;
+	LibraryDatabase* m_db;
+	qint64 m_stamp;
+	bool m_offline;
 	QIcon                          m_icon;
 	bool                           m_running          = false;
 	QComboBox*                     m_status_combo     = nullptr;

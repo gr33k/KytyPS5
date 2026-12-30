@@ -58,6 +58,8 @@
 #include <QToolBar>
 #include <QToolButton>
 #include <QTimer>
+#include <QDateTime>
+#include <QUuid>
 #include <QTemporaryDir>
 #include <QUrl>
 #include <QVariant>
@@ -103,6 +105,7 @@ public:
 
 	void Setup(MainDialog* main_dialog);
 	void SaveWindowState();
+	void SavePlaytime();
 	void ShowAbout();
 	void UpdateToolbarIcons();
 	QString CreateLogFile(const Configuration& info);
@@ -143,6 +146,8 @@ private:
 	bool     m_expect_kill  = false;
 	QString  m_last_log_path;
 	QElapsedTimer m_run_timer;
+	QString m_session, m_session_path;
+	qint64 m_started = 0;
 
 	QPointer<ConfigurationItem> m_running_item;
 
@@ -154,6 +159,7 @@ private:
 	QAction*  m_action_add_folder    = nullptr;
 	QAction*  m_action_install_pkg   = nullptr;
 	QAction*  m_action_edit          = nullptr;
+	QAction*  m_action_details       = nullptr;
 	QAction*  m_action_delete        = nullptr;
 	QAction*  m_action_open_folder   = nullptr;
 	QAction*  m_action_patches       = nullptr;
@@ -207,7 +213,7 @@ void MainDialogPrivate::Setup(MainDialog* main_dialog) {
 	connect(m_ui->widget, &ConfigurationListWidget::Select, this, [this]() {
 		Update();
 		const auto* item = m_ui->widget->GetSelectedItem();
-		m_title_sound.SetTitle(m_process.state() == QProcess::NotRunning && item != nullptr
+		m_title_sound.SetTitle(m_process.state() == QProcess::NotRunning && item != nullptr && !item->Offline()
 		                           ? item->GetInfo().basedir
 		                           : QString());
 	});
@@ -230,11 +236,24 @@ void MainDialogPrivate::Setup(MainDialog* main_dialog) {
 	connect(m_update_checker, &UpdateChecker::InstallingChanged, m_action_updates,
 	        &QAction::setDisabled);
 
+	auto* checkpoint = new QTimer(this);
+	connect(checkpoint, &QTimer::timeout, this, &MainDialogPrivate::SavePlaytime);
+	connect(&m_process, &QProcess::started, this, [this, checkpoint]() {
+		if (!m_running_item) return;
+		m_session = QUuid::createUuid().toString();
+		m_session_path = m_running_item->GetInfo().game_path;
+		m_started = QDateTime::currentMSecsSinceEpoch();
+		m_run_timer.start();
+		checkpoint->start(30000);
+	});
 	connect(&m_process,
 	        static_cast<void (QProcess::*)(int, QProcess::ExitStatus)>(&QProcess::finished),
-	        [this](int exitCode, QProcess::ExitStatus exitStatus) {
+	        this, [this, checkpoint](int exitCode, QProcess::ExitStatus exitStatus) {
+		        checkpoint->stop();
 		        const bool failed =
 		            (exitStatus == QProcess::CrashExit || exitCode != 0);
+		        if (!failed || m_expect_kill || m_run_timer.elapsed() >= 30000) SavePlaytime();
+		        m_session.clear();
 		        const bool expect_kill = m_expect_kill;
 		        m_expect_kill          = false;
 		        QPointer<ConfigurationItem> finished_item = m_running_item;
@@ -388,6 +407,11 @@ void MainDialogPrivate::BuildChrome() {
 	        [window]() { QMessageBox::aboutQt(window); });
 
 	auto* menu_file = window->menuBar()->addMenu(tr("&Library"));
+	auto* recent = menu_file->addAction(tr("&Continue Playing…"), m_ui->widget,
+	                                    &ConfigurationListWidget::ContinuePlaying);
+	recent->setShortcut(QKeySequence(QStringLiteral("Ctrl+J")));
+	window->addAction(recent);
+	menu_file->addSeparator();
 	menu_file->addAction(action_add_folder);
 	menu_file->addAction(m_action_install_pkg);
 	menu_file->addAction(action_rescan);
@@ -396,6 +420,10 @@ void MainDialogPrivate::BuildChrome() {
 
 	auto* menu_game = window->menuBar()->addMenu(tr("&Game"));
 	menu_game->addAction(m_action_run);
+	m_action_details = menu_game->addAction(tr("Game &Details…"), m_ui->widget,
+	                                        &ConfigurationListWidget::ShowDetails);
+	m_action_details->setShortcut(QKeySequence(QStringLiteral("Ctrl+I")));
+	window->addAction(m_action_details);
 	menu_game->addSeparator();
 	menu_game->addAction(m_action_open_folder);
 	menu_game->addAction(m_action_patches);
@@ -646,6 +674,11 @@ void MainDialogPrivate::BuildChrome() {
 	action_status_bar->setChecked(true);
 	connect(action_status_bar, &QAction::toggled, window->statusBar(), &QWidget::setVisible);
 	menu_view->addAction(action_status_bar);
+}
+
+void MainDialogPrivate::SavePlaytime() {
+	if (!m_session.isEmpty())
+		m_ui->widget->Database().Record(m_session, m_session_path, m_started, m_run_timer.elapsed());
 }
 
 void MainDialogPrivate::SaveWindowState() {
@@ -1078,6 +1111,7 @@ void MainDialog::changeEvent(QEvent* event) {
 }
 
 void MainDialog::closeEvent(QCloseEvent* event) {
+	m_p->SavePlaytime();
 	m_p->SaveWindowState();
 	QMainWindow::closeEvent(event);
 }
@@ -1117,6 +1151,7 @@ void MainDialogPrivate::ReadSettings(QSettings& s) {
 }
 
 void MainDialogPrivate::Run(const QString& activity) {
+	if (!m_ui->widget->GetSelectedItem() || m_ui->widget->GetSelectedItem()->Offline()) return;
 	if (m_update_checker->IsInstalling()) {
 		return;
 	}
@@ -1532,7 +1567,7 @@ void MainDialogPrivate::Update() {
 	if (item != nullptr) {
 		const auto& info = item->GetInfo();
 		auto        dir  = info.basedir;
-		run_enabled = run_enabled && !dir.isEmpty();
+		run_enabled = run_enabled && !dir.isEmpty() && !item->Offline();
 		folder_open = !dir.isEmpty() && !Common::IsSupportedArchive(GameContent::ToPath(dir));
 		if (!info.name.isEmpty()) {
 			const QString name   = info.name.toHtmlEscaped();
@@ -1549,6 +1584,7 @@ void MainDialogPrivate::Update() {
 				status_text += tr(" | <b>%1</b> (%2)").arg(name, serial);
 			}
 		}
+		if (item->Offline()) status_text += tr(" | Offline");
 		has_patches  = Cheats::IsSupportedTitleId(info.title_id);
 	}
 
@@ -1556,12 +1592,13 @@ void MainDialogPrivate::Update() {
 
 	m_ui->widget->SetRunEnabled(run_enabled);
 	m_action_run->setEnabled(run_enabled);
+	m_action_details->setEnabled(item != nullptr);
 	m_action_edit->setEnabled(item != nullptr && !item_busy);
 	m_action_delete->setEnabled(item != nullptr && !item_busy &&
 	                            item->GetInfo().custom_settings);
-	m_action_open_folder->setEnabled(folder_open);
+	m_action_open_folder->setEnabled(folder_open && !item->Offline());
 	m_action_patches->setEnabled(item != nullptr && !item_busy && has_patches);
-	m_action_trophies->setEnabled(item != nullptr);
+	m_action_trophies->setEnabled(item != nullptr && !item->Offline());
 
 	m_status_games->setText(status_text);
 

@@ -42,6 +42,12 @@
 #include <QKeySequence>
 #include <QLineEdit>
 #include <QListView>
+#include <QListWidget>
+#include <QLabel>
+#include <QGridLayout>
+#include <QBoxLayout>
+#include <QDialogButtonBox>
+#include <QToolButton>
 #include <QMenu>
 #include <QMessageBox>
 #include <QPointer>
@@ -104,11 +110,8 @@ static QString PathKey(const QString& path) {
 		return {};
 	}
 
-	auto canonical = QFileInfo(normalized).canonicalFilePath();
-	if (canonical.isEmpty()) {
-		canonical = normalized;
-	}
-	canonical = QDir::cleanPath(canonical);
+	// Keep cached lookups independent of network drive availability.
+	const auto canonical = QDir::cleanPath(normalized);
 
 #ifdef __linux__
 	return canonical;
@@ -228,6 +231,29 @@ ConfigurationListWidget::ConfigurationListWidget(QWidget* parent)
 	SetupGameGrid(m_ui->cfgs_list, m_ui->cfgs_grid);
 	m_flow = new CoverFlow(m_ui->cfgs_list, m_ui->game_views);
 	m_ui->game_views->addWidget(m_flow);
+	auto* flow_actions = new QHBoxLayout(m_flow);
+	flow_actions->setContentsMargins(14, 12, 14, 0);
+	flow_actions->setAlignment(Qt::AlignTop | Qt::AlignLeft);
+	const auto flow_button = [this, flow_actions](const QString& name, const QString& shortcut) {
+		auto* button = new QToolButton(m_flow);
+		button->setText(name);
+		button->setToolTip(name + " (" + shortcut + ")");
+		button->setCursor(Qt::PointingHandCursor);
+		button->setStyleSheet("QToolButton {color:white; background:rgba(8,12,22,175);"
+		                      "padding:7px 12px; border:1px solid rgba(255,255,255,65); border-radius:5px;}"
+		                      "QToolButton:hover,QToolButton:focus {background:palette(highlight);}"
+		                      "QToolButton:disabled {color:#959aa5;}");
+		flow_actions->addWidget(button);
+		return button;
+	};
+	auto* details = flow_button(tr("Game Details"), "Ctrl+I");
+	auto* recent = flow_button(tr("Continue Playing"), "Ctrl+J");
+	details->setEnabled(false);
+	connect(this, &ConfigurationListWidget::Select, details, [this, details]() {
+		details->setEnabled(m_selected_item != nullptr);
+	});
+	connect(details, &QToolButton::clicked, this, &ConfigurationListWidget::ShowDetails);
+	connect(recent, &QToolButton::clicked, this, &ConfigurationListWidget::ContinuePlaying);
 	connect(m_flow, &CoverFlow::Activate, this, [this]() {
 		if (m_run_enabled && m_selected_item) emit Run();
 	});
@@ -260,6 +286,14 @@ ConfigurationListWidget::ConfigurationListWidget(QWidget* parent)
 	        &ConfigurationListWidget::ApplyCompatibility);
 
 	ReadSettings();
+	const auto profile = QFileInfo(m_settings_file).absoluteDir();
+	if (!QDir().mkpath(profile.path()) ||
+	    !m_database.Open(profile.filePath(QStringLiteral("KytyLibrary.sqlite")))) {
+		QTimer::singleShot(0, this, [this]() {
+			QMessageBox::warning(this, tr("Library database"),
+			                     tr("Library caching and play history are unavailable. Check the settings folder permissions and SQLite driver."));
+		});
+	}
 	if (m_compatibility->IsLocal()) {
 		m_compatibility->Load();
 	}
@@ -328,7 +362,8 @@ void ConfigurationListWidget::SetView(View mode) {
 	++m_flow_generation;
 	auto* view = mode == View::Grid ? static_cast<QAbstractItemView*>(m_ui->cfgs_grid) : m_ui->cfgs_list;
 	m_ui->game_views->setCurrentWidget(view);
-	m_ui->game_views->SetBackgroundImage(m_selected_item ? m_selected_item->GetInfo().basedir : QString());
+	m_ui->game_views->SetBackgroundImage(m_selected_item && !m_selected_item->Offline()
+	                                        ? m_selected_item->GetInfo().basedir : QString());
 	view->setCurrentIndex(view->currentIndex().siblingAtColumn(GAME_NAME_COLUMN));
 	view->scrollTo(view->currentIndex());
 	view->setFocus();
@@ -501,16 +536,6 @@ ConfigurationListWidget::CreateConfiguration(const ConfigurationItem& item) cons
 	info->addcont            = m_addcont.value(item.GetInfo().title_id.trimmed().toUpper());
 	return info;
 }
-
-struct GameMetadata {
-	QString title_name;
-	QString title_id;
-	QString gameVersion;
-	QString firmwareVer;
-	bool    pro_supported   = false;
-	bool    vr_supported    = false;
-	bool    activity_intent = false;
-};
 
 static QString GetJsonString(const QJsonObject& obj, const QString& key) {
 	return obj.value(key).toString().trimmed();
@@ -687,21 +712,15 @@ bool ConfigurationListWidget::HasValidGameDirectory() const {
 	return !m_game_dirs.isEmpty();
 }
 
-struct LibraryEntry {
-	QString base;
-	QString game_path;
-	QString legacy_game_path;
-	GameMetadata metadata;
-	bool archive;
-};
-
 using LibraryEntries = std::vector<LibraryEntry>;
 
-static void DiscoverLibrary(QPromise<LibraryEntries>& promise, const QStringList& directories) {
+static void DiscoverLibrary(QPromise<LibraryEntries>& promise, const QStringList& directories,
+                            const LibraryEntries& previous) {
 	LibraryEntries results;
+	QString source;
 	const QString eboot_name = QStringLiteral("eboot.bin");
 	QSet<QString> found_games;
-	const auto add_game = [&found_games, &eboot_name, &results](const QString& base, const QString& game_path,
+	const auto add_game = [&found_games, &eboot_name, &results, &source](const QString& base, const QString& game_path,
 	                                       const QString& legacy_game_path, const QString& fallback,
 	                                       bool archive) {
 		const QString game_key = PathKey(game_path);
@@ -719,7 +738,13 @@ static void DiscoverLibrary(QPromise<LibraryEntries>& promise, const QStringList
 		    GetGameMetadata(GameContent::ReadFile(base, QStringLiteral("sce_sys/param.json"),
 		                                          GameContent::MaxMetadataSize),
 		                    fallback);
-		results.push_back({base, game_path, legacy_game_path, metadata, archive});
+		const auto stamp = [](const QString& file) {
+			const QFileInfo f(file);
+			return f.lastModified().toMSecsSinceEpoch() ^ f.size();
+		};
+		const qint64 artwork = archive ? stamp(base) :
+		    stamp(base + "/sce_sys/icon0.png") ^ (stamp(base + "/sce_sys/pic0.png") * 3);
+		results.push_back({base, game_path, legacy_game_path, metadata, archive, source, artwork});
 	};
 	const auto scan_archives = [&add_game](const QDir& directory, const QDir& root) {
 		const auto entries = directory.entryInfoList(QDir::Files | QDir::NoSymLinks, QDir::Name);
@@ -736,7 +761,14 @@ static void DiscoverLibrary(QPromise<LibraryEntries>& promise, const QStringList
 	for (const auto& root_path: directories) {
 		if (promise.isCanceled()) return;
 		QDir root(root_path);
-		if (root_path.isEmpty() || !root.exists()) {
+		source = root_path;
+		if (root_path.isEmpty() || !root.exists() || !root.isReadable()) {
+			for (auto e : previous) {
+				if (e.root != root_path || found_games.contains(PathKey(e.game_path))) continue;
+				found_games.insert(PathKey(e.game_path));
+				e.offline = true;
+				results.push_back(std::move(e));
+			}
 			continue;
 		}
 
@@ -781,6 +813,10 @@ static void DiscoverLibrary(QPromise<LibraryEntries>& promise, const QStringList
 }
 
 void ConfigurationListWidget::ScanGameDirectory() {
+	if (m_initial_scan && !m_scan) {
+		m_snapshot = m_database.Load(m_game_dirs);
+		if (!m_snapshot.empty()) ApplyLibrary(m_snapshot, false);
+	}
 	// Leave the current library usable while a slow or remote folder is being read.
 	if (m_scan != nullptr) {
 		m_scan->cancel();
@@ -792,7 +828,7 @@ void ConfigurationListWidget::ScanGameDirectory() {
 	connect(watcher, &QFutureWatcher<LibraryEntries>::finished, this, [this, watcher]() {
 		if (watcher == m_scan) FinishScan();
 	});
-	watcher->setFuture(QtConcurrent::run(DiscoverLibrary, m_game_dirs));
+	watcher->setFuture(QtConcurrent::run(DiscoverLibrary, m_game_dirs, m_snapshot));
 }
 
 void ConfigurationListWidget::FinishScan() {
@@ -808,6 +844,15 @@ void ConfigurationListWidget::FinishScan() {
 	emit Scanning(false);
 	if (watcher->isCanceled()) return;
 	auto entries = watcher->future().takeResult();
+	const bool refresh = !m_initial_scan;
+	m_initial_scan = false;
+	if (!refresh && entries == m_snapshot && !entries.empty()) return;
+	m_database.Save(entries);
+	m_snapshot = std::move(entries);
+	ApplyLibrary(m_snapshot, refresh);
+}
+
+void ConfigurationListWidget::ApplyLibrary(const LibraryEntries& entries, bool refresh) {
 	// Commit an active inline editor before destroying its row or replacing its data.
 	if (auto* focused = QApplication::focusWidget();
 	    focused != nullptr && m_ui->cfgs_list->isAncestorOf(focused)) {
@@ -835,8 +880,8 @@ void ConfigurationListWidget::FinishScan() {
 		}
 	}
 
-	const auto add_game = [this, &running_items](const LibraryEntry& entry) {
-		const auto& [base, game_path, legacy_game_path, metadata, archive] = entry;
+	const auto add_game = [this, &running_items, refresh](const LibraryEntry& entry) {
+		const auto& [base, game_path, legacy_game_path, metadata, archive, root, stamp, offline] = entry;
 		const auto game_key = PathKey(game_path);
 		auto info = std::make_unique<Configuration>();
 		info->custom_settings =
@@ -858,7 +903,7 @@ void ConfigurationListWidget::FinishScan() {
 			return;
 		}
 
-		auto* item = new ConfigurationItem(std::move(info), m_ui->cfgs_list);
+		auto* item = new ConfigurationItem(std::move(info), m_ui->cfgs_list, &m_database, stamp, offline, refresh);
 		item->SetCompatibilityEditable(!item->GetInfo().title_id.trimmed().isEmpty());
 		connect(item->GetStatusCombo(), &QComboBox::currentIndexChanged, item,
 		        [this, item](int /*index*/) {
@@ -1335,6 +1380,10 @@ void ConfigurationListWidget::RefreshFlow() {
 	if (!m_selected_item || generation != m_flow_generation) return;
 	const auto base = m_selected_item->GetInfo().basedir;
 	const auto status = m_selected_item->GetStatusCombo()->currentText();
+	if (m_selected_item->Offline()) {
+		m_flow->SetDetails({}, status, tr("Offline"));
+		return;
+	}
 	m_flow->SetDetails(base, status, {});
 	QTimer::singleShot(350, this, [this, generation, base, status]() {
 		if (generation != m_flow_generation || !m_selected_item) return;
@@ -1360,8 +1409,11 @@ void ConfigurationListWidget::SelectItem(QTreeWidgetItem* witem) {
 
 
 	m_selected_item = item;
-	if (CurrentView() == View::Flow) RefreshFlow();
-	else m_ui->game_views->SetBackgroundImage(item->GetInfo().basedir);
+	if (CurrentView() == View::Flow) {
+		RefreshFlow();
+	} else {
+		m_ui->game_views->SetBackgroundImage(item->Offline() ? QString() : item->GetInfo().basedir);
+	}
 
 	emit Select();
 }
@@ -1373,6 +1425,181 @@ void ConfigurationListWidget::list_itemDoubleClicked(QTreeWidgetItem* witem, int
 	}
 }
 
+static QString PlayDuration(qint64 milliseconds) {
+	const qint64 minutes = milliseconds / 60000;
+	if (minutes < 1) return QObject::tr("%1 sec").arg(milliseconds / 1000);
+	if (minutes < 60) return QObject::tr("%1 min").arg(minutes);
+	return QObject::tr("%1 hr %2 min").arg(minutes / 60).arg(minutes % 60);
+}
+
+static QString LastPlayed(const PlayStats& stats) {
+	if (!stats.launches) return QObject::tr("Never");
+	const auto local = QDateTime::fromMSecsSinceEpoch(stats.last);
+	return QLocale().toString(local.date(), QLocale::ShortFormat) + "  " +
+	       QLocale().toString(local.time(), QLocale::ShortFormat);
+}
+
+void ConfigurationListWidget::ShowDetails() {
+	auto* game = m_selected_item;
+	if (!game) return;
+	const auto& info = game->GetInfo();
+	const auto stats = m_database.History().value(info.game_path);
+	QDialog dialog(this);
+	dialog.setWindowTitle(tr("Game Details"));
+	dialog.resize(730, 430);
+	auto* layout = new QVBoxLayout(&dialog);
+	layout->setContentsMargins(24, 22, 24, 20);
+	layout->setSpacing(18);
+	auto* content = new QHBoxLayout;
+	layout->addLayout(content, 1);
+	content->setSpacing(24);
+	auto* art = new QLabel;
+	art->setFixedSize(224, 224);
+	art->setAlignment(Qt::AlignCenter);
+	content->addWidget(art, 0, Qt::AlignTop);
+	auto* fields = new QGridLayout;
+	fields->setHorizontalSpacing(18);
+	fields->setVerticalSpacing(8);
+	fields->setColumnStretch(1, 1);
+	content->addLayout(fields, 1);
+	const auto label = [](const QString& value) {
+		auto* l = new QLabel;
+		l->setTextFormat(Qt::PlainText);
+		l->setText(value);
+		l->setWordWrap(true);
+		l->setTextInteractionFlags(Qt::TextSelectableByMouse);
+		return l;
+	};
+	auto* title = label(info.name);
+	auto font = title->font();
+	font.setPixelSize(23);
+	font.setWeight(QFont::DemiBold);
+	title->setFont(font);
+	fields->addWidget(title, 0, 0, 1, 2);
+	int row = 1;
+	const auto field = [&](const QString& name, const QString& value) {
+		auto* key = label(name);
+		auto key_font = key->font();
+		key_font.setWeight(QFont::DemiBold);
+		key->setFont(key_font);
+		fields->addWidget(key, row, 0, Qt::AlignTop);
+		auto* text = label(value.isEmpty() ? QStringLiteral("—") : value);
+		fields->addWidget(text, row++, 1);
+		return text;
+	};
+	field(tr("Title ID"), info.title_id);
+	field(tr("Version"), info.gameVersion);
+	field(tr("Firmware"), info.firmwareVer);
+	field(tr("Compatibility"), game->GetStatusCombo()->currentText());
+	auto* size = field(tr("Installed size"), game->text(GAME_SIZE_COLUMN));
+	field(tr("Last played"), LastPlayed(stats));
+	field(tr("Playtime"), PlayDuration(stats.milliseconds));
+	field(tr("Launches"), QString::number(stats.launches));
+	auto* progress = field(tr("Trophies"), game->Offline() ? tr("Offline") : tr("Loading…"));
+	if (!info.game_comment.isEmpty()) field(tr("Notes"), info.game_comment.left(240));
+	const auto update = [art, game, size]() {
+		art->setPixmap(game->icon(GAME_NAME_COLUMN).pixmap(224, 224));
+		size->setText(game->text(GAME_SIZE_COLUMN));
+	};
+	update();
+	connect(m_ui->cfgs_list, &QTreeWidget::itemChanged, &dialog,
+	        [game, update](QTreeWidgetItem* item, int) { if (item == game) update(); });
+	if (!game->Offline()) {
+		auto* watcher = new QFutureWatcher<QString>(&dialog);
+		connect(watcher, &QFutureWatcher<QString>::finished, &dialog, [progress, watcher]() {
+			const auto text = watcher->result();
+			progress->setText(text.isEmpty() ? tr("Unavailable") : text.section(' ', -1));
+		});
+		watcher->setFuture(TrophyViewerDialog::ProgressText(*CreateConfiguration(*game), m_runtime_directory));
+	}
+	auto* path = new QLineEdit(QDir::toNativeSeparators(info.basedir));
+	path->setReadOnly(true);
+	path->setAccessibleName(tr("Game location"));
+	path->setCursorPosition(0);
+	layout->addWidget(path);
+	auto* actions = new QDialogButtonBox(QDialogButtonBox::Close);
+	layout->addWidget(actions);
+	connect(actions, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+	auto* play = actions->addButton(tr("Run"), QDialogButtonBox::ActionRole);
+	play->setEnabled(m_run_enabled);
+	connect(play, &QPushButton::clicked, &dialog, &QDialog::accept);
+	auto* trophies = actions->addButton(tr("Trophies"), QDialogButtonBox::ActionRole);
+	trophies->setEnabled(!game->Offline());
+	connect(trophies, &QPushButton::clicked, this, &ConfigurationListWidget::ViewTrophies);
+	auto* settings = actions->addButton(tr("Game Settings"), QDialogButtonBox::ActionRole);
+	settings->setEnabled(!game->IsRunning());
+	connect(settings, &QPushButton::clicked, &dialog, [&dialog]() { dialog.done(2); });
+	const int result = dialog.exec();
+	if (result == 2) edit_configuration();
+	else if (result == QDialog::Accepted && m_run_enabled && m_selected_item == game) emit Run();
+}
+
+void ConfigurationListWidget::ContinuePlaying() {
+	const auto history = m_database.History();
+	QList<ConfigurationItem*> recent;
+	for (int i = 0; i < m_ui->cfgs_list->topLevelItemCount(); ++i) {
+		auto* game = static_cast<ConfigurationItem*>(m_ui->cfgs_list->topLevelItem(i));
+		if (history.contains(game->GetInfo().game_path)) recent.append(game);
+	}
+	std::sort(recent.begin(), recent.end(), [&history](auto* a, auto* b) {
+		return history.value(a->GetInfo().game_path).last > history.value(b->GetInfo().game_path).last;
+	});
+	QDialog dialog(this);
+	dialog.setWindowTitle(tr("Continue Playing"));
+	auto* layout = new QVBoxLayout(&dialog);
+	layout->setContentsMargins(18, 18, 18, 16);
+	layout->setSpacing(12);
+	if (recent.isEmpty()) {
+		layout->addWidget(new QLabel(tr("Launch a game to see it here with your playtime.")));
+		auto* close = new QDialogButtonBox(QDialogButtonBox::Close);
+		connect(close, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+		layout->addWidget(close);
+		dialog.exec();
+		return;
+	}
+	dialog.resize(600, 120 + 84 * qMin(5, int(recent.size())));
+	layout->addWidget(new QLabel(tr("Recently played")));
+	auto* list = new QListWidget;
+	list->setIconSize(QSize(68, 68));
+	list->setSpacing(4);
+	list->setAlternatingRowColors(true);
+	list->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+	layout->addWidget(list);
+	for (auto* game : recent) {
+		const auto& info = game->GetInfo();
+		const auto stats = history.value(info.game_path);
+		auto* row = new QListWidgetItem(game->icon(GAME_NAME_COLUMN),
+		    info.name + (game->Offline() ? tr("  ·  Offline") : QString()) + "\n" +
+		    LastPlayed(stats) + "    ·    " + PlayDuration(stats.milliseconds), list);
+		row->setSizeHint(QSize(0, 76));
+		row->setToolTip(QDir::toNativeSeparators(info.basedir));
+	}
+	connect(m_ui->cfgs_list, &QTreeWidget::itemChanged, &dialog, [&](QTreeWidgetItem* item, int column) {
+		const auto i = recent.indexOf(static_cast<ConfigurationItem*>(item));
+		if (i >= 0 && column == GAME_NAME_COLUMN) list->item(i)->setIcon(item->icon(column));
+	});
+	auto* buttons = new QDialogButtonBox(QDialogButtonBox::Close);
+	layout->addWidget(buttons);
+	auto* run = buttons->addButton(tr("Run"), QDialogButtonBox::ActionRole);
+	auto* details = buttons->addButton(tr("Game Details"), QDialogButtonBox::ActionRole);
+	connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+	connect(run, &QPushButton::clicked, &dialog, &QDialog::accept);
+	connect(details, &QPushButton::clicked, &dialog, [&dialog]() { dialog.done(2); });
+	const bool busy = std::any_of(recent.begin(), recent.end(), [](auto* g) { return g->IsRunning(); });
+	connect(list, &QListWidget::currentRowChanged, &dialog, [run, busy, &recent](int i) {
+		run->setEnabled(i >= 0 && !recent[i]->Offline() && !busy);
+	});
+	connect(list, &QListWidget::itemActivated, run, &QPushButton::click);
+	list->setCurrentRow(0);
+	const int result = dialog.exec();
+	if (!result || list->currentRow() < 0) return;
+	auto* selected = recent[list->currentRow()];
+	m_search->clear();
+	m_ui->cfgs_list->setCurrentItem(selected);
+	if (result == 2) ShowDetails();
+	else if (m_run_enabled && selected == m_selected_item) emit Run();
+}
+
 void ConfigurationListWidget::ShowContextMenu(QTreeWidgetItem* witem) {
 	auto* item = static_cast<ConfigurationItem*>(witem);
 
@@ -1382,6 +1609,11 @@ void ConfigurationListWidget::ShowContextMenu(QTreeWidgetItem* witem) {
 	}
 
 	QMenu      menu;
+	if (item) menu.addAction(tr("Game Details…"), this, &ConfigurationListWidget::ShowDetails);
+	if (item && item->Offline()) {
+		menu.exec(QCursor::pos());
+		return;
+	}
 	const auto save_data_dirs = item != nullptr ? GetSaveDataDirs(item->GetInfo()) : QStringList();
 
 	QAction* action_run = menu.addAction(tr("Run"), this, SIGNAL(Run()));
