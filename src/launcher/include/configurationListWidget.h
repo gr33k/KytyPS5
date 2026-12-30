@@ -51,7 +51,9 @@ public:
 	void ShowDetails();
 	void ManageSaves();
 	void SmartCheck();
-	void ContinuePlaying();
+	void RecentlyPlayed();
+	bool StartAtLastPlayed() const { return m_start_at_last_played; }
+	void SetStartAtLastPlayed(bool enabled);
 	LibraryDatabase& Database() { return m_database; }
 	QLineEdit* SearchField() const { return m_search; }
 	[[nodiscard]] QStringList GetGameDirectories() const { return m_game_dirs; }
@@ -101,6 +103,8 @@ private:
 	std::vector<LibraryEntry> m_snapshot;
 	bool m_initial_scan = true;
 	void RefreshFlow();
+	ConfigurationItem* FlowStartItem();
+	bool m_start_at_last_played = true;
 	CoverFlow* m_flow = nullptr;
 	quint64 m_flow_generation = 0;
 	QFutureWatcher<std::vector<LibraryEntry>>* m_scan = nullptr;

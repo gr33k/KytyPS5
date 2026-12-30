@@ -408,8 +408,8 @@ void MainDialogPrivate::BuildChrome() {
 	        [window]() { QMessageBox::aboutQt(window); });
 
 	auto* menu_file = window->menuBar()->addMenu(tr("&Library"));
-	auto* recent = menu_file->addAction(tr("&Continue Playing…"), m_ui->widget,
-	                                    &ConfigurationListWidget::ContinuePlaying);
+	auto* recent = menu_file->addAction(tr("&Recently Played…"), m_ui->widget,
+	                                    &ConfigurationListWidget::RecentlyPlayed);
 	recent->setShortcut(QKeySequence(QStringLiteral("Ctrl+J")));
 	window->addAction(recent);
 	menu_file->addSeparator();
@@ -616,6 +616,19 @@ void MainDialogPrivate::BuildChrome() {
 	add_view(tr("List"), View::List, Qt::Key_1);
 	add_view(tr("Grid"), View::Grid, Qt::Key_2);
 	auto* flow = add_view(tr("Cover Flow"), View::Flow, Qt::Key_3);
+	auto* start_menu = menu_view->addMenu(tr("Cover Flow Start Position"));
+	layouts->addSeparator();
+	layouts->addMenu(start_menu);
+	auto* positions = new QActionGroup(start_menu);
+	for (bool last : {true, false}) {
+		auto* position = start_menu->addAction(last ? tr("Last Played Game") : tr("First Game in List"));
+		position->setActionGroup(positions);
+		position->setCheckable(true);
+		position->setChecked(m_ui->widget->StartAtLastPlayed() == last);
+		connect(position, &QAction::triggered, this, [this, last]() {
+			m_ui->widget->SetStartAtLastPlayed(last);
+		});
+	}
 	grid_slider_action->setVisible(m_ui->widget->CurrentView() == View::Grid);
 	m_fullscreen = menu_view->addAction(tr("Fullscreen Cover Flow"));
 	m_fullscreen->setCheckable(true);

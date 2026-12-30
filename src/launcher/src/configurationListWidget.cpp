@@ -243,14 +243,12 @@ ConfigurationListWidget::ConfigurationListWidget(QWidget* parent)
 	run->setEnabled(false);
 	connect(run, &QToolButton::clicked, m_flow, &CoverFlow::Activate);
 	auto* details = flow_button(tr("Game Details"), "Ctrl+I");
-	auto* recent = flow_button(tr("Continue Playing"), "Ctrl+J");
 	flow_actions->addStretch();
 	details->setEnabled(false);
 	connect(this, &ConfigurationListWidget::Select, details, [this, details]() {
 		details->setEnabled(m_selected_item != nullptr);
 	});
 	connect(details, &QToolButton::clicked, this, &ConfigurationListWidget::ShowDetails);
-	connect(recent, &QToolButton::clicked, this, &ConfigurationListWidget::ContinuePlaying);
 	connect(m_flow, &CoverFlow::Activate, this, [this]() {
 		if (m_run_enabled && m_selected_item) emit Run();
 	});
@@ -348,6 +346,32 @@ int ConfigurationListWidget::GridIconWidth() const {
 	return m_ui->cfgs_grid->iconSize().width();
 }
 
+ConfigurationItem* ConfigurationListWidget::FlowStartItem() {
+	auto* list = m_ui->cfgs_list;
+	if (!list->topLevelItemCount()) return nullptr;
+	const auto history = m_start_at_last_played ? m_database.History() : QMap<QString, PlayStats>{};
+	ConfigurationItem* selected = nullptr;
+	qint64 latest = 0;
+	for (int i = 0; i < list->topLevelItemCount(); ++i) {
+		auto* game = static_cast<ConfigurationItem*>(list->topLevelItem(i));
+		if (game->isHidden()) continue;
+		if (!selected) selected = game;
+		if (history.isEmpty()) break;
+		const auto last = history.value(game->GetInfo().game_path).last;
+		if (!game->Offline() && last > latest) {
+			latest = last;
+			selected = game;
+		}
+	}
+	return selected;
+}
+
+void ConfigurationListWidget::SetStartAtLastPlayed(bool enabled) {
+	m_start_at_last_played = enabled;
+	if (CurrentView() == View::Flow) m_ui->cfgs_list->setCurrentItem(FlowStartItem());
+	WriteSettings();
+}
+
 void ConfigurationListWidget::SetView(View mode) {
 	if (m_controller_preview) m_controller_preview->SetNavigationEnabled(mode == View::Flow);
 	if (mode == View::Flow) {
@@ -357,6 +381,7 @@ void ConfigurationListWidget::SetView(View mode) {
 		}
 		m_ui->game_views->SetBackgroundImage({});
 		m_ui->game_views->setCurrentWidget(m_flow);
+		m_ui->cfgs_list->setCurrentItem(FlowStartItem());
 		m_flow->setFocus();
 		RefreshFlow();
 		return;
@@ -406,6 +431,7 @@ void ConfigurationListWidget::WriteSettings() {
 	s->setValue(CONF_GAME_DIRS, m_game_dirs);
 	s->setValue(CONF_ADDONS_DIR, m_addons_dir);
 	s->setValue("library_view", static_cast<int>(CurrentView()));
+	s->setValue("cover_flow_last_played", m_start_at_last_played);
 	s->setValue("grid_view", CurrentView() == View::Grid);
 	s->setValue("grid_icon_width", GridIconWidth());
 	s->remove(CONF_GAME_DIR);
@@ -457,6 +483,7 @@ void ConfigurationListWidget::ReadSettings() {
 	s->beginGroup(CONF_LAUNCHER);
 	SetGridSize(qBound(128, s->value("grid_icon_width", 224).toInt(), 320));
 	const int previous = s->value("grid_view", false).toBool() ? 1 : 0;
+	m_start_at_last_played = s->value("cover_flow_last_played", true).toBool();
 	SetView(static_cast<View>(qBound(0, s->value("library_view", previous).toInt(), 2)));
 	m_game_dirs = NormalizeGameDirectories(SettingsStringList(s->value(CONF_GAME_DIRS)));
 	if (m_game_dirs.isEmpty()) {
@@ -948,10 +975,7 @@ void ConfigurationListWidget::ApplyLibrary(const LibraryEntries& entries, bool r
 		}
 	}
 	if (!selected_item && CurrentView() == View::Flow) {
-		for (int i = 0; i < m_ui->cfgs_list->topLevelItemCount(); ++i) {
-			auto* item = static_cast<ConfigurationItem*>(m_ui->cfgs_list->topLevelItem(i));
-			if (!item->isHidden()) { selected_item = item; break; }
-		}
+		selected_item = FlowStartItem();
 	}
 	m_ui->cfgs_list->setCurrentItem(selected_item);
 	SelectItem(selected_item);
@@ -1678,7 +1702,7 @@ void ConfigurationListWidget::ShowDetails() {
 	else if (result == QDialog::Accepted && m_run_enabled && m_selected_item == game) emit Run();
 }
 
-void ConfigurationListWidget::ContinuePlaying() {
+void ConfigurationListWidget::RecentlyPlayed() {
 	const auto history = m_database.History();
 	QList<ConfigurationItem*> recent;
 	for (int i = 0; i < m_ui->cfgs_list->topLevelItemCount(); ++i) {
@@ -1689,7 +1713,7 @@ void ConfigurationListWidget::ContinuePlaying() {
 		return history.value(a->GetInfo().game_path).last > history.value(b->GetInfo().game_path).last;
 	});
 	QDialog dialog(this);
-	dialog.setWindowTitle(tr("Continue Playing"));
+	dialog.setWindowTitle(tr("Recently Played"));
 	auto* layout = new QVBoxLayout(&dialog);
 	layout->setContentsMargins(18, 18, 18, 16);
 	layout->setSpacing(12);
@@ -1702,7 +1726,6 @@ void ConfigurationListWidget::ContinuePlaying() {
 		return;
 	}
 	dialog.resize(600, 120 + 84 * qMin(5, int(recent.size())));
-	layout->addWidget(new QLabel(tr("Recently played")));
 	auto* list = new QListWidget;
 	list->setIconSize(QSize(68, 68));
 	list->setSpacing(4);
