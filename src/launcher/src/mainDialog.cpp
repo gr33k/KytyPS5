@@ -642,6 +642,7 @@ void MainDialogPrivate::BuildChrome() {
 	connect(exit_fullscreen, &QAction::triggered, this, [this]() { m_fullscreen->setChecked(false); });
 	connect(m_fullscreen, &QAction::toggled, this, [this, window, flow, exit_fullscreen](bool enabled) {
 		exit_fullscreen->setEnabled(enabled);
+		m_ui->widget->SetFullscreenMargins(enabled);
 		if (enabled) {
 			m_was_maximized = window->isMaximized();
 			m_show_toolbar = m_toolbar->isVisible();

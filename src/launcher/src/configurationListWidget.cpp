@@ -162,6 +162,8 @@ ConfigurationListWidget::ConfigurationListWidget(QWidget* parent)
 	m_compatibility = new CompatibilityDatabase(
 	    QCoreApplication::arguments().contains(QStringLiteral("--local")), this);
 	m_ui->setupUi(this);
+	m_windowed_horizontal = m_ui->horizontalLayout_2->contentsMargins();
+	m_windowed_vertical = m_ui->verticalLayout->contentsMargins();
 
 	m_search = new QLineEdit(this);
 	m_search->setObjectName(QStringLiteral("search_line_edit"));
@@ -371,6 +373,16 @@ void ConfigurationListWidget::SetStartAtLastPlayed(bool enabled) {
 	m_start_at_last_played = enabled;
 	if (CurrentView() == View::Flow) m_ui->cfgs_list->setCurrentItem(FlowStartItem());
 	WriteSettings();
+}
+
+void ConfigurationListWidget::SetFullscreenMargins(bool fullscreen) {
+	if (fullscreen) {
+		m_ui->gridLayout->setContentsMargins(0, 0, 0, 0);
+	} else {
+		m_ui->gridLayout->unsetContentsMargins();
+	}
+	m_ui->horizontalLayout_2->setContentsMargins(fullscreen ? QMargins{} : m_windowed_horizontal);
+	m_ui->verticalLayout->setContentsMargins(fullscreen ? QMargins{} : m_windowed_vertical);
 }
 
 void ConfigurationListWidget::SetView(View mode) {

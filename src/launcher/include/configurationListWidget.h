@@ -69,6 +69,7 @@ public:
 	View CurrentView() const;
 	int GridIconWidth() const;
 	void SetView(View view);
+	void SetFullscreenMargins(bool fullscreen);
 	void SetGridSize(int width);
 
 signals:
@@ -106,6 +107,8 @@ private:
 	ConfigurationItem* FlowStartItem();
 	bool m_start_at_last_played = true;
 	CoverFlow* m_flow = nullptr;
+	QMargins m_windowed_horizontal;
+	QMargins m_windowed_vertical;
 	quint64 m_flow_generation = 0;
 	QFutureWatcher<std::vector<LibraryEntry>>* m_scan = nullptr;
 	void               SelectItem(QTreeWidgetItem* witem);
