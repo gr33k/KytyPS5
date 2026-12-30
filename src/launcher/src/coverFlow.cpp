@@ -18,6 +18,19 @@ CoverFlow::CoverFlow(QTreeWidget* library, QWidget* parent)
 	setObjectName(QStringLiteral("cover_flow"));
 	setAccessibleName(tr("Cover Flow"));
 	setFocusPolicy(Qt::StrongFocus);
+	setMouseTracking(true);
+	m_navigation.setDuration(280);
+	m_navigation.setStartValue(0.);
+	m_navigation.setEndValue(1.);
+	m_navigation.setEasingCurve(QEasingCurve::InOutSine);
+	connect(&m_navigation, &QVariantAnimation::valueChanged, this, [this]() { update(); });
+	m_dismiss.setSingleShot(true);
+	m_dismiss.setInterval(3200);
+	connect(&m_dismiss, &QTimer::timeout, this, [this]() {
+		if (!window()->isFullScreen() || m_hover_exit) return;
+		m_navigation.setDirection(QAbstractAnimation::Backward);
+		m_navigation.start();
+	});
 	m_slide.setEasingCurve(QEasingCurve::OutCubic);
 	m_fade.setDuration(390);
 	m_fade.setStartValue(0.);
@@ -186,6 +199,36 @@ int CoverFlow::Hit(const QPointF& point) const {
 	return -1;
 }
 
+void CoverFlow::ShowNavigation() {
+	m_navigation.setDirection(QAbstractAnimation::Forward);
+	if (m_navigation.currentTime() < m_navigation.duration()) m_navigation.start();
+	m_dismiss.start();
+}
+
+void CoverFlow::mouseMoveEvent(QMouseEvent* event) {
+	const auto point = event->position();
+	if (window()->isFullScreen() && point.y() < 84) ShowNavigation();
+	const bool hover = m_full.contains(point);
+	if (hover != m_hover_exit) {
+		m_hover_exit = hover;
+		if (hover) setCursor(Qt::PointingHandCursor);
+		else {
+			unsetCursor();
+			m_dismiss.start();
+		}
+		update();
+	}
+	QOpenGLWidget::mouseMoveEvent(event);
+}
+
+void CoverFlow::leaveEvent(QEvent* event) {
+	m_hover_exit = false;
+	unsetCursor();
+	m_dismiss.start();
+	update();
+	QOpenGLWidget::leaveEvent(event);
+}
+
 void CoverFlow::mousePressEvent(QMouseEvent* event) {
 	const auto point = event->position();
 	if (m_full.contains(point)) { emit ToggleFullscreen(); return; }
@@ -234,9 +277,52 @@ void CoverFlow::paintGL() {
 		p.setPen(color);
 		p.drawText(box, Qt::AlignCenter, p.fontMetrics().elidedText(label, Qt::ElideRight, int(box.width())));
 	};
-	m_full = QRectF(w - 148, 12, 136, 36);
-	text(m_full, window()->isFullScreen() ? tr("Esc   Exit fullscreen") : tr("F11   Fullscreen"),
-	     13, true, Qt::white);
+	const bool full = window()->isFullScreen();
+	const bool populated = m_index >= 0 && !m_rows.isEmpty() && m_tree->currentItem();
+	const qreal opacity = full ? m_navigation.currentValue().toReal() : 1.;
+	m_full = {};
+	if (opacity > 0.) {
+		p.save();
+		p.setOpacity(opacity);
+		const qreal size = qBound(.85, h / 900., 1.24);
+		const qreal width = populated ? 402 : 158;
+		const QPointF origin(cx - width * size / 2., (16 - 8 * (1 - opacity)) * size);
+		p.translate(origin);
+		p.scale(size, size);
+		const QRectF panel(0, 0, width, 44);
+		p.setPen(Qt::NoPen);
+		p.setBrush(QColor(0, 0, 0, 52));
+		p.drawRoundedRect(panel.translated(0, 3), 22, 22);
+		p.setPen(QPen(QColor(255, 255, 255, 46), 1));
+		p.setBrush(QColor(10, 15, 26, 217));
+		p.drawRoundedRect(panel, 22, 22);
+		const auto key = [&](qreal x, qreal span, const QString& label) {
+			const QRectF cap(x, 10, span, 24);
+			p.setPen(QPen(QColor(255, 255, 255, 55), 1));
+			p.setBrush(QColor(255, 255, 255, 22));
+			p.drawRoundedRect(cap, 6, 6);
+			text(cap, label, 12, true, Qt::white);
+		};
+		if (populated) {
+			key(14, 26, QStringLiteral("←"));
+			key(45, 26, QStringLiteral("→"));
+			text({76, 0, 62, 44}, tr("Browse"), 13, true, Qt::white);
+			p.setPen(QColor(255, 255, 255, 54));
+			for (int x: {150, 244}) p.drawLine(x, 13, x, 31);
+			text({151, 0, 92, 44}, QStringLiteral("%1 / %2").arg(m_index + 1).arg(m_rows.size()),
+			     14, true, m_accent.lighter(135));
+		}
+		const qreal x = width - 158;
+		if (opacity > .2) m_full = QRectF(origin.x() + x * size, origin.y(), 158 * size, 44 * size);
+		if (m_hover_exit) {
+			p.setPen(Qt::NoPen);
+			p.setBrush(QColor(255, 255, 255, 28));
+			p.drawRoundedRect(QRectF(x + 4, 4, 150, 36), 18, 18);
+		}
+		key(x + 13, 36, full ? tr("Esc") : tr("F11"));
+		text({x + 52, 0, 96, 44}, full ? tr("Exit fullscreen") : tr("Fullscreen"), 13, true, Qt::white);
+		p.restore();
+	}
 	m_hits.clear();
 	if (m_index < 0 || m_rows.isEmpty() || !m_tree->currentItem()) {
 		text(rect(), m_tree->topLevelItemCount() ? tr("No matching games") : tr("No games in the library"),
@@ -333,8 +419,6 @@ void CoverFlow::paintGL() {
 	if (!m_trophies.isEmpty()) meta << m_trophies;
 	text(QRectF(12, h*.821, w-24, h*.055), meta.join(QStringLiteral("    ·    ")),
 	     int(16*scale), false, QColor(210,220,239));
-	text(QRectF(12, 12, 178, 36), tr("←  Browse  →     %1 / %2")
-	     .arg(m_index+1).arg(m_rows.size()), 13, true, Qt::white);
 	m_left = QRectF(12, cy-23, 46, 46);
 	m_right = QRectF(w-58, cy-23, 46, 46);
 	for (const auto& button: {m_left, m_right}) {

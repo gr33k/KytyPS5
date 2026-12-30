@@ -376,6 +376,7 @@ void ConfigurationListWidget::SetStartAtLastPlayed(bool enabled) {
 }
 
 void ConfigurationListWidget::SetFullscreenMargins(bool fullscreen) {
+	m_flow->ShowNavigation();
 	if (fullscreen) {
 		m_ui->gridLayout->setContentsMargins(0, 0, 0, 0);
 	} else {
@@ -424,7 +425,7 @@ void ConfigurationListWidget::EditPatches() {
 void ConfigurationListWidget::WriteSettings() {
 	QFile                      file = QFile(QDir(".").absoluteFilePath(CONF_FILE_NAME));
 	std::unique_ptr<QSettings> s;
-	if (file.exists()) {
+	if (m_compatibility->IsLocal() || file.exists()) {
 		s = std::make_unique<QSettings>(CONF_FILE_NAME, QSettings::IniFormat);
 	} else {
 #ifdef __linux__
@@ -477,7 +478,7 @@ void ConfigurationListWidget::WriteSettings() {
 void ConfigurationListWidget::ReadSettings() {
 	QFile                      file = QFile(QDir(".").absoluteFilePath(CONF_FILE_NAME));
 	std::unique_ptr<QSettings> s;
-	if (file.exists()) {
+	if (m_compatibility->IsLocal() || file.exists()) {
 		s = std::make_unique<QSettings>(CONF_FILE_NAME, QSettings::IniFormat);
 	} else {
 #ifdef __linux__

@@ -3,6 +3,7 @@
 #include <QOpenGLWidget>
 #include <QPolygonF>
 #include <QSet>
+#include <QTimer>
 #include <QVariantAnimation>
 
 class ControllerPreview;
@@ -16,6 +17,7 @@ class CoverFlow final: public QOpenGLWidget {
 public:
 	CoverFlow(QTreeWidget* library, QWidget* parent);
 	void Refresh();
+	void ShowNavigation();
 	void SetController(ControllerPreview* controller);
 	void SetDetails(QString base, QString status, QString trophies);
 
@@ -28,6 +30,8 @@ protected:
 	void paintGL() override;
 	void keyPressEvent(QKeyEvent*) override;
 	void mousePressEvent(QMouseEvent*) override;
+	void mouseMoveEvent(QMouseEvent*) override;
+	void leaveEvent(QEvent*) override;
 	void mouseDoubleClickEvent(QMouseEvent*) override;
 	void wheelEvent(QWheelEvent*) override;
 	void hideEvent(QHideEvent*) override;
@@ -41,6 +45,9 @@ private:
 	QList<int> m_rows;
 	QList<QPair<QPolygonF, int>> m_hits;
 	QVariantAnimation m_slide, m_fade;
+	QVariantAnimation m_navigation;
+	QTimer m_dismiss;
+	bool m_hover_exit = false;
 	QPixmap m_previous, m_backdrop;
 	QColor m_accent{85, 158, 255};
 	QString m_base, m_status, m_trophies;

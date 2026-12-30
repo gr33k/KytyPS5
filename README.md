@@ -19,7 +19,7 @@
 
 1. [Download the Windows x64 ZIP](https://github.com/gr33k/KytyPS5/releases/tag/v0.4.0) and extract it into a new, writable folder. Keep all files together.
 2. Open **`kyty_launcher.exe`** and choose **Library → Add Game Folder**. Select a folder containing your extracted games or `.zar` archives.
-3. Press **Ctrl+3** for Cover Flow. Browse with **← →** or a controller, press **F11** for fullscreen, then **Enter** to play.
+3. Press **Ctrl+3** for Cover Flow. Browse with **← →** or a controller, press **F11** for fullscreen, then **Enter** to play. Move the pointer to the top to bring back the navigation banner.
 
 Use a current **Vulkan 1.3** driver. Cover Flow also requires OpenGL. For a portable profile, start `kyty_launcher.exe --local`. [Upgrading from an older build?](docs/releases/v0.4.0.md#upgrading)
 
