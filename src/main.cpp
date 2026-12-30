@@ -534,15 +534,20 @@ static int Main(int argc, char* argv[]) {
 		        ? std::filesystem::current_path() / "pkg_out"
 		        : options.install_pkg_dir;
 		{
-			// Clear a previous extraction; never the caller's whole folder.
-			std::error_code clean_ec;
-			std::filesystem::remove_all(out_dir / "pfs_files", clean_ec);
+			// A previous extraction may be the user's only copy of a game.
+			std::error_code ec;
+			const auto target = out_dir / "pfs_files";
+			if (std::filesystem::exists(target, ec) || ec) {
+				::printf("PKG: choose a new output folder; cannot safely create %s\n",
+				         target.string().c_str());
+				return 3;
+			}
 		}
 		const uint32_t n =
 		    Libs::Firmware::PkgParser::ExtractAll(pr, options.install_pkg.string(), out_dir.string());
 		if (n == 0) {
 			::printf("PKG_ERROR_EMPTY\n");
-			::printf("PKG '%s' produced no files (extraction failed).\n", pr.content_id.c_str());
+			::printf("PKG '%s' extraction failed or was incomplete.\n", pr.content_id.c_str());
 			return 3;
 		}
 		::printf("PKG_CONTENT_ID=%s\n", pr.content_id.c_str());

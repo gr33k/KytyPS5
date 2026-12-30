@@ -13,7 +13,7 @@
 class ConfigurationItem;
 class CompatibilityDatabase;
 class ControllerPreview;
-class QEvent;
+class QLineEdit;
 class QTreeWidgetItem;
 
 namespace Ui {
@@ -43,7 +43,7 @@ public:
 
 	bool EnsureGameDirectory();
 	void ScanGameDirectory();
-	void FocusSearch();
+	QLineEdit* SearchField() const { return m_search; }
 	[[nodiscard]] QStringList GetGameDirectories() const { return m_game_dirs; }
 	void AddGameDirectory(const QString& directory);
 	void ViewTrophies();
@@ -63,9 +63,6 @@ signals:
 	void Run(const QString& activity = {});
 	void Select();
 	void PreviewControllerColor(const QString& color);
-
-protected:
-	void changeEvent(QEvent* event) override;
 
 public slots:
 	void WriteSettings();
@@ -88,11 +85,11 @@ private:
 	void               SelectItem(QTreeWidgetItem* witem);
 	void               ShowContextMenu(QTreeWidgetItem* witem);
 	void               ApplyCompatibility();
-	void               UpdateToolbarIcons();
 	void               ImportGameSettings(QWidget* parent);
 	void               ExportGameSettings(QWidget* parent) const;
 	[[nodiscard]] bool HasValidGameDirectory() const;
 
+	QLineEdit*                    m_search = nullptr;
 	ConfigurationItem*            m_selected_item = nullptr;
 	bool                          m_run_enabled   = true;
 	Ui::ConfigurationListWidget*  m_ui            = nullptr;

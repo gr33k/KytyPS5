@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstring>
 #include <fstream>
+#include <optional>
 #include <filesystem>
 #include <sstream>
 #include <iomanip>
@@ -1108,7 +1109,7 @@ uint32_t ScanWalk(ScanImage& img, uint32_t dir_ino, const std::string& prefix,
                 if (progress != nullptr) {
                     ++progress->done;
                     progress->bytes_done += written;
-                    ::printf("KYTY_PROGRESS=%llu/%llu\n",
+                    ::printf("\nKYTY_PROGRESS=%llu/%llu\n",
                              static_cast<unsigned long long>(progress->bytes_done),
                              static_cast<unsigned long long>(progress->bytes_total));
                     ::printf("KYTY_FILES=%u/%u\n", progress->done, progress->total);
@@ -1149,7 +1150,7 @@ void ScanCountFiles(ScanImage& img, uint32_t dir_ino, int depth, ScanProgress& p
 // Extract a whole tree with KYTY_PROGRESS lines the launcher turns into a
 // determinate progress bar.
 uint32_t ScanExtractTree(ScanImage& img, uint32_t root_ino, const std::string& out_dir) {
-    ::printf("KYTY_STAGE=scanning\n");
+    ::printf("\nKYTY_STAGE=scanning\n");
     ::fflush(stdout);
     ScanProgress progress;
     ScanCountFiles(img, root_ino, 0, progress);
@@ -3460,7 +3461,9 @@ bool NapsParseCnt(std::ifstream& f, uint64_t cnt_off, std::vector<NapsCntEntry>&
 	return true;
 }
 
-uint32_t ExtractNapsFih(const std::string& pkg_path, const PkgParseResult& result,
+// Only an unrecognized layout permits trying another extractor. Once recognized,
+// an incomplete extraction must return zero even if some files were written.
+std::optional<uint32_t> ExtractNapsFih(const std::string& pkg_path, const PkgParseResult& result,
 		const std::string& output_dir) {
 	LOGF("PKG: trying NAPS/FIH extraction for %s", result.content_id.c_str());
 	std::filesystem::path game_out = std::filesystem::path(output_dir) / "pfs_files";
@@ -3475,12 +3478,12 @@ uint32_t ExtractNapsFih(const std::string& pkg_path, const PkgParseResult& resul
 	NapsOuterPfs outer;
 	if (!outer.Open(f, result.pfs_segment_offset, result.pfs_segment_size, result.pfs_image_offset)) {
 		LOGF("PKG: outer PFS open failed");
-		return 0;
+		return std::nullopt;
 	}
 	uint32_t naps_ino = 0, image_ino = 0;
 	if (!outer.Find("naps_pkg_layout.dat", naps_ino) || !outer.Find("pfs_image.dat", image_ino)) {
 		LOGF("PKG: outer PFS does not contain naps_pkg_layout.dat/pfs_image.dat");
-		return 0;
+		return std::nullopt;
 	}
 	LOGF("PKG: outer files pfs_image.dat=%llu bytes, naps_pkg_layout.dat=%llu bytes",
 		static_cast<unsigned long long>(outer.InodeSize(image_ino)),
@@ -3493,14 +3496,17 @@ uint32_t ExtractNapsFih(const std::string& pkg_path, const PkgParseResult& resul
 	NapsInnerImage inner;
 	if (!inner.Open(outer, image_ino, blob)) return 0;
 	std::vector<NapsInnerFile> files;
-	if (!inner.Files(files)) return 0;
+	if (!inner.Files(files) || files.empty()) return 0;
 	LOGF("PKG: inner image lists %zu file(s)", files.size());
 
 	std::vector<NapsCntEntry> cnt_entries;
 	bool have_cnt = false;
 	if (result.metadata_offset != 0) {
 		have_cnt = NapsParseCnt(f, result.metadata_offset, cnt_entries);
-		if (!have_cnt) LOGF("PKG: CNT container parse failed (continuing without sce_sys entries)");
+		if (!have_cnt) {
+			LOGF("PKG: CNT container parse failed");
+			return 0;
+		}
 	}
 
 	uint64_t total_bytes = 0;
@@ -3509,7 +3515,7 @@ uint32_t ExtractNapsFih(const std::string& pkg_path, const PkgParseResult& resul
 		for (const auto& e : cnt_entries) total_bytes += e.size;
 	}
 	uint64_t total_files = files.size() + (have_cnt ? cnt_entries.size() : 0);
-	::printf("KYTY_STAGE=extracting\n");
+	::printf("\nKYTY_STAGE=extracting\n");
 	::fflush(stdout);
 
 	int max_files = -1;
@@ -3521,7 +3527,7 @@ uint32_t ExtractNapsFih(const std::string& pkg_path, const PkgParseResult& resul
 	uint32_t written = 0;
 	uint64_t done_bytes = 0;
 	auto progress = [&]() {
-		::printf("KYTY_PROGRESS=%llu/%llu\n", static_cast<unsigned long long>(done_bytes),
+		::printf("\nKYTY_PROGRESS=%llu/%llu\n", static_cast<unsigned long long>(done_bytes),
 			static_cast<unsigned long long>(total_bytes));
 		::printf("KYTY_FILES=%u/%llu\n", written, static_cast<unsigned long long>(total_files));
 		::fflush(stdout);
@@ -3533,33 +3539,35 @@ uint32_t ExtractNapsFih(const std::string& pkg_path, const PkgParseResult& resul
 			std::error_code dec;
 			std::filesystem::create_directories(dest.parent_path(), dec);
 			uint64_t copied = CarveCopy(f, result.metadata_offset + e.off, e.size, dest.string());
-			if (copied == e.size) {
+			if (!dec && copied == e.size) {
 				++written;
 				done_bytes += e.size;
 				LOGF("PKG: CNT sce_sys/%s (%u bytes)", e.name.c_str(), e.size);
 			} else {
 				LOGF("PKG: CNT sce_sys/%s copy short (%llu/%u)", e.name.c_str(),
 					static_cast<unsigned long long>(copied), e.size);
+				return 0;
 			}
 			progress();
-			if (max_files > 0 && written >= static_cast<uint32_t>(max_files)) return written;
+			if (max_files > 0 && written >= static_cast<uint32_t>(max_files)) return 0;
 		}
 	}
 
 	for (const auto& file : files) {
+		if (!NapsPlainRelativePath(file.path)) return 0;
 		std::filesystem::path dest = game_out / file.path;
 		std::error_code dec;
 		std::filesystem::create_directories(dest.parent_path(), dec);
-		if (!inner.CopyFile(file, dest.string())) {
+		if (dec || !inner.CopyFile(file, dest.string())) {
 			LOGF("PKG: failed extracting %s", file.path.c_str());
-			return written;
+			return 0;
 		}
 		++written;
 		done_bytes += file.size;
 		LOGF("PKG: extracted %s (%llu bytes)", file.path.c_str(),
 			static_cast<unsigned long long>(file.size));
 		progress();
-		if (max_files > 0 && written >= static_cast<uint32_t>(max_files)) return written;
+		if (max_files > 0 && written >= static_cast<uint32_t>(max_files) && written < total_files) return 0;
 	}
 	LOGF("PKG: NAPS extraction complete, %u file(s) to %s", written, game_out.string().c_str());
 	return written;
@@ -3591,9 +3599,9 @@ uint32_t PkgParser::ExtractAll
     // PS5 finalized-image NAPS layout (plaintext-patched FIH with Kraken
     // inner image): walk outer PFS -> naps layout -> inner tree directly.
     if (result.is_finalized_image && result.is_plaintext_patched) {
-        const uint32_t n = ExtractNapsFih(pkg_path, result, output_dir);
-        if (n > 0) return n;
-        LOGF("PKG: NAPS extraction failed - falling back to existing paths");
+        const auto n = ExtractNapsFih(pkg_path, result, output_dir);
+        if (n.has_value()) return *n;
+        LOGF("PKG: NAPS layout not recognized - trying existing paths");
     }
 
     // PS5 data-first / NAPS layout: shared superblock not at segment start

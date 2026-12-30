@@ -41,39 +41,25 @@ QLineEdit#search_line_edit:focus {
     border-color: palette(highlight);
 }
 
-QToolButton#grid_view_button,
-QToolButton#refresh_button,
-QToolButton#global_settings_button,
-QToolButton#input_mapping_button,
-QToolButton#edit_button,
-QToolButton#trophy_overview_button,
-QToolButton#delete_button {
-    background: transparent;
-    border: 1px solid transparent;
-    border-radius: 5px;
-    padding: 3px;
+QToolBar#library_toolbar {
+    spacing: 4px;
+    padding: 5px 8px;
+    border: 0;
+    border-bottom: 1px solid palette(mid);
 }
-
-QToolButton#grid_view_button:hover,
-QToolButton#refresh_button:hover,
-QToolButton#global_settings_button:hover,
-QToolButton#input_mapping_button:hover,
-QToolButton#edit_button:hover,
-QToolButton#trophy_overview_button:hover,
-QToolButton#delete_button:hover {
-    background: palette(button);
+QToolBar#library_toolbar QToolButton {
+    padding: 5px 7px;
+    border: 1px solid transparent;
+    border-radius: 4px;
+}
+QToolBar#library_toolbar QToolButton:hover {
+    background: palette(midlight);
     border-color: palette(mid);
 }
-
-QToolButton#grid_view_button:checked,
-QToolButton#grid_view_button:pressed,
-QToolButton#refresh_button:pressed,
-QToolButton#global_settings_button:pressed,
-QToolButton#input_mapping_button:pressed,
-QToolButton#edit_button:pressed,
-QToolButton#trophy_overview_button:pressed,
-QToolButton#delete_button:pressed {
-    background: palette(midlight);
+QToolBar#library_toolbar QToolButton:checked,
+QToolBar#library_toolbar QToolButton:pressed {
+    background: palette(highlight);
+    color: palette(highlighted-text);
 }
 
 QComboBox#game_status_editor {

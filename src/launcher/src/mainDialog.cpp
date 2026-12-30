@@ -56,7 +56,7 @@
 #include <QStyleHints>
 #include <QTextStream>
 #include <QToolBar>
-#include <QWidgetAction>
+#include <QTemporaryDir>
 #include <QUrl>
 #include <QVariant>
 #include <QtCore>
@@ -211,8 +211,11 @@ void MainDialogPrivate::Setup(MainDialog* main_dialog) {
 
 	connect(m_update_checker, &UpdateChecker::CheckingChanged, m_action_updates,
 	        &QAction::setDisabled);
-	connect(main_dialog, &MainDialog::Resize, this,
-	        [this]() { SaveWindowState(); });
+	connect(main_dialog, &MainDialog::Resize, this, [this]() {
+		m_toolbar->setToolButtonStyle(m_main_dialog->width() < 940
+		                                  ? Qt::ToolButtonIconOnly : Qt::ToolButtonTextBesideIcon);
+		SaveWindowState();
+	});
 
 	connect(m_update_checker, &UpdateChecker::InstallingChanged, this, &MainDialogPrivate::Update);
 	connect(m_update_checker, &UpdateChecker::InstallingChanged, m_action_updates,
@@ -350,7 +353,12 @@ void MainDialogPrivate::BuildChrome() {
 	action_find->setShortcut(QKeySequence::Find);
 	action_find->setStatusTip(tr("Search the game list"));
 	connect(action_find, &QAction::triggered, this,
-	        [this]() { m_ui->widget->FocusSearch(); });
+	        [this]() {
+		        m_toolbar->show();
+		        auto* search = m_ui->widget->SearchField();
+		        search->setFocus(Qt::ShortcutFocusReason);
+		        search->selectAll();
+	        });
 
 	m_action_check_startup =
 	    new QAction(tr("Check for updates on startup"), window);
@@ -401,6 +409,7 @@ void MainDialogPrivate::BuildChrome() {
 	auto* menu_tools = window->menuBar()->addMenu(tr("&Tools"));
 	menu_tools->addAction(action_global);
 	menu_tools->addAction(action_inputs);
+	menu_tools->addAction(action_trophy_overview);
 
 	auto* action_pkg_folder = new QAction(tr("Set Package Install &Folder..."), window);
 	action_pkg_folder->setStatusTip(
@@ -419,7 +428,6 @@ void MainDialogPrivate::BuildChrome() {
 	auto* menu_view = window->menuBar()->addMenu(tr("&View"));
 	menu_view->addAction(action_find);
 	menu_view->addSeparator();
-	menu_view->addAction(m_action_check_startup);
 
 	auto* menu_theme = menu_view->addMenu(tr("&Theme"));
 	auto* theme_group = new QActionGroup(window);
@@ -445,30 +453,48 @@ void MainDialogPrivate::BuildChrome() {
 
 	auto* menu_help = window->menuBar()->addMenu(tr("&Help"));
 	menu_help->addAction(m_action_updates);
+	menu_help->addAction(m_action_check_startup);
 	menu_help->addSeparator();
 	menu_help->addAction(action_about);
 	menu_help->addAction(action_about_qt);
 
-	m_toolbar = window->addToolBar(tr("Main"));
-	m_toolbar->setObjectName(QStringLiteral("main_toolbar"));
+	m_toolbar = window->addToolBar(tr("Library Toolbar"));
+	m_toolbar->setObjectName(QStringLiteral("library_toolbar"));
+	m_toolbar->setMovable(false);
+	m_toolbar->setFloatable(false);
+	m_toolbar->setIconSize(QSize(20, 20));
+	m_action_install_pkg->setIconText(tr("Install PKG"));
+	action_rescan->setIconText(tr("Rescan"));
+	action_global->setIconText(tr("Global Settings"));
 	m_toolbar->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
 	m_toolbar->addAction(m_action_run);
 	m_toolbar->addAction(m_action_install_pkg);
 	m_toolbar->addAction(action_rescan);
 	m_toolbar->addSeparator();
 	m_toolbar->addAction(action_global);
+	for (auto* action: {action_inputs, m_action_edit, action_trophy_overview}) {
+		action->setPriority(QAction::LowPriority);
+		m_toolbar->addAction(action);
+	}
 
-	// Grid view controls live in the View menu; the launcher list already has
-	// its own grid toggle and search box, so the toolbar stays minimal.
+	auto* spacer = new QWidget(m_toolbar);
+	spacer->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+	m_toolbar->addWidget(spacer);
+	m_toolbar->addWidget(m_ui->widget->SearchField());
+	m_toolbar->addSeparator();
 	auto* action_grid_view = new QAction(QIcon(QStringLiteral(":/icons/grid-view.svg")),
 	                                     tr("Grid View"), window);
 	action_grid_view->setStatusTip(tr("Toggle grid view"));
+	action_grid_view->setIconText(tr("Grid"));
 	action_grid_view->setCheckable(true);
 	action_grid_view->setChecked(m_ui->widget->IsGridView());
 	connect(action_grid_view, &QAction::toggled, m_ui->widget,
 	        &ConfigurationListWidget::SetGridView);
 	m_action_grid_view = action_grid_view;
 	menu_view->addAction(action_grid_view);
+	m_toolbar->addAction(action_grid_view);
+	connect(action_grid_view, &QAction::toggled, m_ui->widget,
+	        &ConfigurationListWidget::WriteSettings);
 
 	auto* grid_size_slider = new QSlider(Qt::Horizontal, window);
 	grid_size_slider->setObjectName(QStringLiteral("grid_size_slider"));
@@ -483,11 +509,13 @@ void MainDialogPrivate::BuildChrome() {
 	        &ConfigurationListWidget::SetGridSize);
 	connect(grid_size_slider, &QSlider::sliderReleased, m_ui->widget,
 	        &ConfigurationListWidget::WriteSettings);
-	auto* grid_slider_action = new QWidgetAction(window);
-	grid_slider_action->setDefaultWidget(grid_size_slider);
+	grid_size_slider->setFixedWidth(100);
+	auto* grid_slider_action = m_toolbar->addWidget(grid_size_slider);
 	grid_slider_action->setVisible(m_ui->widget->IsGridView());
 	connect(action_grid_view, &QAction::toggled, grid_slider_action, &QAction::setVisible);
-	menu_view->addAction(grid_slider_action);
+	connect(grid_size_slider, &QSlider::valueChanged, this, [this, grid_size_slider]() {
+		if (!grid_size_slider->isSliderDown()) m_ui->widget->WriteSettings();
+	});
 
 	UpdateToolbarIcons();
 
@@ -1061,13 +1089,16 @@ void MainDialogPrivate::InstallPackage() {
 		return;
 	}
 
-	// Run the emulator with --install-pkg to extract the package into the chosen
-	// folder. Keep the working directory at the emulator's own folder, exactly
-	// like a normal game launch, and pass the destination explicitly.
+	// Keep incomplete installs separate from the library and previous installs.
+	QTemporaryDir staging(extract_qdir.filePath(QStringLiteral(".kyty-install-XXXXXX")));
+	if (!staging.isValid()) {
+		QMessageBox::critical(m_main_dialog, tr("Install Package"), staging.errorString());
+		return;
+	}
 	QProcess install_process;
 	install_process.setProgram(interpreter);
 	install_process.setArguments(QStringList { QStringLiteral("--install-pkg"), pkg_path,
-	                                           QStringLiteral("--install-pkg-dir"), extract_dir });
+	                                           QStringLiteral("--install-pkg-dir"), staging.path() });
 	install_process.setWorkingDirectory(QFileInfo(interpreter).absoluteDir().path());
 	install_process.setProcessChannelMode(QProcess::MergedChannels);
 #if defined(_WIN32)
@@ -1207,7 +1238,8 @@ void MainDialogPrivate::InstallPackage() {
 		}
 	}
 
-	if (install_process.exitCode() != 0 || extracted == 0) {
+	if (install_process.exitStatus() != QProcess::NormalExit || install_process.exitCode() != 0 ||
+	    extracted <= 0 || (files_total > 0 && extracted < files_total)) {
 		QString reason;
 		if (install_process.exitCode() == 2) {
 			reason = tr("This package is encrypted and cannot be installed. "
@@ -1229,7 +1261,7 @@ void MainDialogPrivate::InstallPackage() {
 
 	// The emulator extracts into <install-pkg-dir>/pfs_files. Give each install its
 	// own per-game folder so a later install never deletes an earlier game.
-	const auto pkg_out = QFileInfo(extract_dir, QStringLiteral("pfs_files"));
+	const auto pkg_out = QFileInfo(QDir(staging.path()), QStringLiteral("pfs_files"));
 	if (!pkg_out.exists() || !pkg_out.isDir()) {
 		QMessageBox::critical(m_main_dialog, tr("Install Package"),
 		                      tr("Extraction did not produce a usable game folder."));
@@ -1246,19 +1278,19 @@ void MainDialogPrivate::InstallPackage() {
 			ch = QLatin1Char('_');
 		}
 	}
-	const auto game_folder = QDir(extract_dir).filePath(folder_name);
-	// A reinstall of the same title replaces the previous copy.
-	std::error_code rm_ec;
-	if (QFileInfo::exists(game_folder)) {
-		std::filesystem::remove_all(std::filesystem::path(game_folder.toStdWString()), rm_ec);
+	if (folder_name.isEmpty() || folder_name == "." || folder_name == "..") {
+		QMessageBox::critical(m_main_dialog, tr("Install Package"), tr("Invalid package name."));
+		return;
 	}
-	std::error_code mv_ec;
-	std::filesystem::rename(std::filesystem::path(pkg_out.absoluteFilePath().toStdWString()),
-	                       std::filesystem::path(game_folder.toStdWString()), mv_ec);
-	if (mv_ec) {
+	QString game_folder = extract_qdir.filePath(folder_name);
+	for (int copy = 2; QFileInfo::exists(game_folder); ++copy) {
+		game_folder = extract_qdir.filePath(tr("%1 (%2)").arg(folder_name).arg(copy));
+	}
+	if (!QDir().rename(pkg_out.absoluteFilePath(), game_folder)) {
+		staging.setAutoRemove(false);
 		QMessageBox::critical(m_main_dialog, tr("Install Package"),
-		                      tr("Cannot move the extracted game into place:\n%1")
-		                          .arg(QString::fromStdString(mv_ec.message())));
+		                      tr("Could not move the game. Extracted files remain at:\n%1")
+		                          .arg(QDir::toNativeSeparators(pkg_out.absoluteFilePath())));
 		return;
 	}
 
@@ -1295,6 +1327,8 @@ void MainDialogPrivate::InstallPackage() {
 		return;
 	}
 
+	m_ui->widget->SearchField()->clear();
+	m_ui->widget->ScanGameDirectory();
 	QMessageBox::information(
 	    m_main_dialog, tr("Package Installed"),
 	    tr("Installed \"%1\" (%2 file(s)) to:\n%3\n\nThe game has been added to your library.")
@@ -1302,8 +1336,6 @@ void MainDialogPrivate::InstallPackage() {
 	        .arg(extracted)
 	        .arg(QDir::toNativeSeparators(game_folder)));
 
-	// Rescan so the newly installed game appears in the list.
-	m_ui->widget->ScanGameDirectory();
 }
 
 QString MainDialogPrivate::CreateLogFile(const Configuration& info) {

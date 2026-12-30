@@ -41,8 +41,6 @@
 #include <QListView>
 #include <QMenu>
 #include <QMessageBox>
-#include <QPainter>
-#include <QPalette>
 #include <QPointer>
 #include <QProcess>
 #include <QProgressDialog>
@@ -55,7 +53,6 @@
 #include <QSignalBlocker>
 #include <QSlider>
 #include <QStyle>
-#include <QToolButton>
 #include <QTreeWidget>
 #include <QUrl>
 #include <QtConcurrentRun>
@@ -199,14 +196,14 @@ ConfigurationListWidget::ConfigurationListWidget(QWidget* parent)
 	    QCoreApplication::arguments().contains(QStringLiteral("--local")), this);
 	m_ui->setupUi(this);
 
-	m_ui->refresh_action->setShortcuts(QKeySequence::Refresh);
-	addAction(m_ui->refresh_action);
-
-	UpdateToolbarIcons();
-	m_ui->input_mapping_button->setToolTip(tr("Edit global input mapping"));
-
-	m_ui->delete_button->setEnabled(false);
-	m_ui->edit_button->setEnabled(false);
+	m_search = new QLineEdit(this);
+	m_search->setObjectName(QStringLiteral("search_line_edit"));
+	m_search->setPlaceholderText(tr("Search name or serial"));
+	m_search->setAccessibleName(tr("Search games by name or serial"));
+	m_search->setToolTip(tr("Search games by name or serial (Ctrl+F)"));
+	m_search->setClearButtonEnabled(true);
+	m_search->setMinimumWidth(140);
+	m_search->setMaximumWidth(320);
 
 	m_ui->cfgs_list->setContextMenuPolicy(Qt::CustomContextMenu);
 	m_ui->cfgs_list->setAllColumnsShowFocus(true);
@@ -228,16 +225,6 @@ ConfigurationListWidget::ConfigurationListWidget(QWidget* parent)
 	SetupGameGrid(m_ui->cfgs_list, m_ui->cfgs_grid);
 	m_ui->cfgs_grid->setContextMenuPolicy(Qt::CustomContextMenu);
 
-	connect(m_ui->refresh_action, &QAction::triggered, this,
-	        &ConfigurationListWidget::ScanGameDirectory);
-	connect(m_ui->input_mapping_button, &QToolButton::clicked, this,
-	        &ConfigurationListWidget::edit_input_mapping);
-	connect(m_ui->edit_button, &QToolButton::clicked, this,
-	        &ConfigurationListWidget::edit_configuration);
-	connect(m_ui->delete_button, &QToolButton::clicked, this,
-	        &ConfigurationListWidget::delete_configuartion);
-	connect(m_ui->trophy_overview_button, &QToolButton::clicked, this,
-	        &ConfigurationListWidget::ViewTrophyOverview);
 	connect(m_ui->cfgs_list, &QTreeWidget::currentItemChanged, this,
 	        &ConfigurationListWidget::SelectItem);
 	connect(m_ui->cfgs_list, &QTreeWidget::itemDoubleClicked, this,
@@ -251,36 +238,15 @@ ConfigurationListWidget::ConfigurationListWidget(QWidget* parent)
 	        [this](const QPoint& pos) {
 		        ShowContextMenu(m_ui->cfgs_list->itemFromIndex(m_ui->cfgs_grid->indexAt(pos)));
 	        });
-	connect(m_ui->grid_view_button, &QToolButton::toggled, this, [this](bool grid) {
-		m_ui->grid_size_slider->setVisible(grid);
-		auto* view = grid ? static_cast<QAbstractItemView*>(m_ui->cfgs_grid) : m_ui->cfgs_list;
-		m_ui->game_views->setCurrentWidget(view);
-		view->setCurrentIndex(view->currentIndex().siblingAtColumn(GAME_NAME_COLUMN));
-		view->scrollTo(view->currentIndex());
-		view->setFocus();
-	});
-	connect(m_ui->grid_view_button, &QToolButton::clicked, this,
-	        &ConfigurationListWidget::WriteSettings);
 	connect(m_ui->cfgs_list->model(), &QAbstractItemModel::layoutChanged, this, [this]() {
-		filter_configurations(m_ui->search_line_edit->text());
+		filter_configurations(m_search->text());
 	});
-	connect(m_ui->search_line_edit, &QLineEdit::textChanged, this,
+	connect(m_search, &QLineEdit::textChanged, this,
 	        &ConfigurationListWidget::filter_configurations);
 	connect(m_compatibility, &CompatibilityDatabase::Updated, this,
 	        &ConfigurationListWidget::ApplyCompatibility);
 
 	ReadSettings();
-	m_ui->grid_size_slider->setVisible(m_ui->grid_view_button->isChecked());
-	const int grid_size = m_ui->grid_size_slider->value();
-	m_ui->cfgs_grid->setIconSize(QSize(grid_size, grid_size));
-	connect(m_ui->grid_size_slider, &QSlider::valueChanged, this, [this](int width) {
-		m_ui->cfgs_grid->setIconSize(QSize(width, width));
-		if (!m_ui->grid_size_slider->isSliderDown()) {
-			WriteSettings();
-		}
-	});
-	connect(m_ui->grid_size_slider, &QSlider::sliderReleased, this,
-	        &ConfigurationListWidget::WriteSettings);
 	if (m_compatibility->IsLocal()) {
 		m_compatibility->Load();
 	}
@@ -318,19 +284,23 @@ void ConfigurationListWidget::SetColumnVisible(int column, bool visible) {
 }
 
 bool ConfigurationListWidget::IsGridView() const {
-	return m_ui->grid_view_button->isChecked();
+	return m_ui->game_views->currentWidget() == m_ui->cfgs_grid;
 }
 
 int ConfigurationListWidget::GridIconWidth() const {
-	return m_ui->grid_size_slider->value();
+	return m_ui->cfgs_grid->iconSize().width();
 }
 
 void ConfigurationListWidget::SetGridView(bool enabled) {
-	m_ui->grid_view_button->setChecked(enabled);
+	auto* view = enabled ? static_cast<QAbstractItemView*>(m_ui->cfgs_grid) : m_ui->cfgs_list;
+	m_ui->game_views->setCurrentWidget(view);
+	view->setCurrentIndex(view->currentIndex().siblingAtColumn(GAME_NAME_COLUMN));
+	view->scrollTo(view->currentIndex());
+	view->setFocus();
 }
 
 void ConfigurationListWidget::SetGridSize(int width) {
-	m_ui->grid_size_slider->setValue(width);
+	m_ui->cfgs_grid->setIconSize(QSize(width, width));
 }
 
 void ConfigurationListWidget::EditPatches() {
@@ -339,31 +309,6 @@ void ConfigurationListWidget::EditPatches() {
 		auto* dialog = new PatchesDialog(m_selected_item->GetInfo(), this);
 		dialog->show();
 	}
-}
-
-void ConfigurationListWidget::changeEvent(QEvent* event) {
-	QWidget::changeEvent(event);
-	if (event->type() == QEvent::ApplicationPaletteChange || event->type() == QEvent::PaletteChange) {
-		UpdateToolbarIcons();
-	}
-}
-
-void ConfigurationListWidget::UpdateToolbarIcons() {
-	const auto color = palette().color(QPalette::Window).lightness() < 128 ? QColor(Qt::white)
-	                                                                      : QColor(Qt::black);
-	const auto set_icon = [&color](QToolButton* button, const QString& resource) {
-		auto pixmap = QIcon(resource).pixmap(button->iconSize(), button->devicePixelRatioF());
-		QPainter painter(&pixmap);
-		painter.setCompositionMode(QPainter::CompositionMode_SourceIn);
-		painter.fillRect(pixmap.rect(), color);
-		button->setIcon(QIcon(pixmap));
-	};
-
-	set_icon(m_ui->input_mapping_button, QStringLiteral(":/icons/input-mapping.svg"));
-	set_icon(m_ui->edit_button, QStringLiteral(":/icons/edit-configuration.svg"));
-	set_icon(m_ui->delete_button, QStringLiteral(":/icons/remove-configuration.svg"));
-	set_icon(m_ui->trophy_overview_button, QStringLiteral(":/icons/trophy.svg"));
-	set_icon(m_ui->grid_view_button, QStringLiteral(":/icons/grid-view.svg"));
 }
 
 void ConfigurationListWidget::WriteSettings() {
@@ -388,8 +333,8 @@ void ConfigurationListWidget::WriteSettings() {
 	m_game_dirs = NormalizeGameDirectories(m_game_dirs);
 	s->setValue(CONF_GAME_DIRS, m_game_dirs);
 	s->setValue(CONF_ADDONS_DIR, m_addons_dir);
-	s->setValue("grid_view", m_ui->grid_view_button->isChecked());
-	s->setValue("grid_icon_width", m_ui->grid_size_slider->value());
+	s->setValue("grid_view", IsGridView());
+	s->setValue("grid_icon_width", GridIconWidth());
 	s->remove(CONF_GAME_DIR);
 	s->endGroup();
 
@@ -437,9 +382,8 @@ void ConfigurationListWidget::ReadSettings() {
 	ConfigurationEditDialog::ReadSettings(*s);
 
 	s->beginGroup(CONF_LAUNCHER);
-	m_ui->grid_view_button->setChecked(s->value("grid_view", false).toBool());
-	m_ui->grid_size_slider->setValue(
-	    s->value("grid_icon_width", m_ui->grid_size_slider->value()).toInt());
+	SetGridSize(qBound(128, s->value("grid_icon_width", 224).toInt(), 320));
+	SetGridView(s->value("grid_view", false).toBool());
 	m_game_dirs = NormalizeGameDirectories(SettingsStringList(s->value(CONF_GAME_DIRS)));
 	if (m_game_dirs.isEmpty()) {
 		m_game_dirs = NormalizeGameDirectories(SettingsStringList(s->value(CONF_GAME_DIR)));
@@ -686,10 +630,6 @@ bool ConfigurationListWidget::EnsureGameDirectory() {
 	return HasValidGameDirectory();
 }
 
-void ConfigurationListWidget::FocusSearch() {
-	m_ui->search_line_edit->setFocus(Qt::ShortcutFocusReason);
-	m_ui->search_line_edit->selectAll();
-}
 
 void ConfigurationListWidget::AddGameDirectory(const QString& directory) {
 	if (directory.trimmed().isEmpty()) {
@@ -830,11 +770,18 @@ void ConfigurationListWidget::ScanGameDirectory() {
 			continue;
 		}
 
+		// The package installer registers the game directory itself.
+		if (root.exists(eboot_name)) {
+			add_game(root.absolutePath(), NormalizeGameDirectory(root.absolutePath()),
+			         root.dirName(), root.dirName(), false);
+			continue;
+		}
 		scan_archives(root, root);
 		QList<QDir> pending_dirs;
 		const auto  root_subdirs =
 		    root.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks);
 		for (const auto& subdir: root_subdirs) {
+			if (subdir.fileName().startsWith(QStringLiteral(".kyty-install-"))) continue;
 			pending_dirs.append(QDir(subdir.absoluteFilePath()));
 		}
 
@@ -853,6 +800,7 @@ void ConfigurationListWidget::ScanGameDirectory() {
 			const auto subdirs =
 			    game_dir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks);
 			for (const auto& subdir: subdirs) {
+				if (subdir.fileName().startsWith(QStringLiteral(".kyty-install-"))) continue;
 				pending_dirs.append(QDir(subdir.absoluteFilePath()));
 			}
 		}
@@ -862,7 +810,7 @@ void ConfigurationListWidget::ScanGameDirectory() {
 	if (sorting_enabled) {
 		m_ui->cfgs_list->sortItems(sort_column, sort_order);
 	}
-	filter_configurations(m_ui->search_line_edit->text());
+	filter_configurations(m_search->text());
 
 	ConfigurationItem* selected_item = nullptr;
 	for (int index = 0; index < m_ui->cfgs_list->topLevelItemCount(); index++) {
@@ -1298,14 +1246,10 @@ void ConfigurationListWidget::SelectItem(QTreeWidgetItem* witem) {
 	if (item == nullptr) {
 		m_selected_item = nullptr;
 		m_ui->game_views->SetBackgroundImage({});
-		m_ui->edit_button->setEnabled(false);
-		m_ui->delete_button->setEnabled(false);
 		emit Select();
 		return;
 	}
 
-	m_ui->delete_button->setEnabled(!item->IsRunning() && item->GetInfo().custom_settings);
-	m_ui->edit_button->setEnabled(!item->IsRunning());
 
 	m_selected_item = item;
 	m_ui->game_views->SetBackgroundImage(item->GetInfo().basedir);
