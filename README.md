@@ -23,6 +23,15 @@
 
 Use a current **Vulkan 1.3** driver. Cover Flow also requires OpenGL. For a portable profile, start `kyty_launcher.exe --local`. [Upgrading from an older build?](docs/releases/v0.4.0.md#upgrading)
 
+## Network access · Off by default
+
+Open **Global Settings → Network** to choose what can connect. The two switches are independent.
+
+- **Launcher online features** fetch compatibility ratings from GitHub Pages at startup (except in `--local` mode). Opening Patches can fetch catalogs and selected files from GitHub Pages and GitHub Raw. GitHub sees your IP address and requested URLs. Title matching happens locally. Automatic updates are unavailable in this fork.
+- **Game networking** lets games use DNS, connect over your LAN or the internet, and listen for connections. Check per-game settings for overrides. The CLI equivalent is `--network-connected`. PSN emulation runs locally.
+
+The **EmuHub adapter** exchanges JSON through local process pipes. It needs no open port. Local games and saves work offline. Network drives still use your operating system's file sharing. The optional **Tracy profiler** opens a separate listener and broadcasts discovery messages when enabled. Leave it off for offline play.
+
 ## Inside the launcher
 
 | | What you can do |

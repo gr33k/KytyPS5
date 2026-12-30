@@ -1,4 +1,5 @@
 #include "common/abi.h"
+#include "common/emulatorConfig.h"
 #include "libs/errno.h"
 #include "libs/network.h"
 #include "loader/symbolDatabase.h"
@@ -32,6 +33,9 @@ using SslGetMemoryPoolStats =
 class NetResolverTest : public testing::Test {
 protected:
   void SetUp() override {
+    Config::ConfigOptions options;
+    options.network_connected = true;
+    Config::Load(options);
     Libs::LibNet::InitNet_1_Net(&symbols);
     ntoa = Function<StartNtoa>("Nd91WaWmG2w");
     multiple = Function<StartNtoaMultipleRecords>("RCCY01Xd+58");
@@ -55,6 +59,16 @@ protected:
   StartNtoaMultipleRecords multiple = nullptr;
   int rid = -1;
 };
+
+TEST_F(NetResolverTest, OfflineByDefault) {
+  Config::Load(Config::ConfigOptions{});
+  NetResolverInfo info{};
+  EXPECT_EQ(multiple(rid, "localhost", &info, 0, 0, 0), Network::NET_ERROR_ENETDOWN);
+  EXPECT_EQ(Network::Net::Socket(2, 1, 6), -1);
+  EXPECT_EQ(Network::Net::Socket(2, 2, 0), -1);
+  EXPECT_EQ(Network::Net::Socket(28, 1, 6), -1);
+  EXPECT_EQ(multiple(rid, "10.1.2.3", &info, 0, 0, 0), 0);
+}
 
 TEST_F(NetResolverTest, MultipleRecordsStoresAddressLiteral) {
   NetResolverInfo info;
@@ -137,5 +151,8 @@ TEST_F(NetResolverTest, SslMemoryPoolStatsReportInitPoolSize) {
 
 int main(int argc, char **argv) {
   testing::InitGoogleTest(&argc, argv);
-  return RUN_ALL_TESTS();
+  Config::Initialize();
+  const int result = RUN_ALL_TESTS();
+  Config::Shutdown();
+  return result;
 }

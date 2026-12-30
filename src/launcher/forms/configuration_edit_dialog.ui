@@ -475,14 +475,37 @@
       <attribute name="title"><string>Network</string></attribute>
       <layout class="QVBoxLayout" name="networkTabLayout">
        <item>
+        <widget class="QGroupBox" name="launcher_network_group">
+         <property name="title"><string>Launcher</string></property>
+         <layout class="QVBoxLayout" name="launcherNetworkLayout">
+          <item>
+           <widget class="QCheckBox" name="allow_online_features">
+            <property name="text"><string>Allow online features (off by default)</string></property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QLabel" name="launcher_network_help">
+            <property name="wordWrap"><bool>true</bool></property>
+            <property name="text"><string>Contact GitHub for compatibility ratings at startup (except in --local mode), remote patches and cheats, and updates on supported builds. Local games, saves and the EmuHub adapter work offline.</string></property>
+           </widget>
+          </item>
+         </layout>
+        </widget>
+       </item>
+       <item>
         <widget class="QCheckBox" name="checkBox_network_connected">
-         <property name="toolTip"><string>Let games use your computer's local network connection.</string></property>
-         <property name="text"><string>Enable network connection</string></property>
+         <property name="text"><string>Allow games to use the network (off by default)</string></property>
         </widget>
        </item>
        <item>
         <widget class="QCheckBox" name="checkBox_psn_emulation">
          <property name="text"><string>Emulate PSN (compatibility)</string></property>
+        </widget>
+       </item>
+       <item>
+        <widget class="QLabel" name="game_network_help">
+         <property name="wordWrap"><bool>true</bool></property>
+         <property name="text"><string>Game networking allows DNS lookups and connections over your LAN or the internet. Games can also listen for connections. Changes apply on the next launch. PSN emulation simulates service responses locally.</string></property>
         </widget>
        </item>
        <item>
@@ -574,7 +597,7 @@
           </item>
           <item row="4" column="0">
            <widget class="QCheckBox" name="checkBox_profiler">
-            <property name="toolTip"><string>Enable the Tracy profiler. Profiling may decrease emulator performance</string></property>
+            <property name="toolTip"><string>Enables a separate network listener and discovery broadcasts for Tracy debugging. Off by default.</string></property>
             <property name="text"><string>Tracy profiler</string></property>
            </widget>
           </item>

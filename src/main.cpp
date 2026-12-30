@@ -69,7 +69,7 @@ static void PrintUsage() {
 	::printf("  --console-language <0-%u>            Console language. Default: 1 (English US).\n",
 	         Config::MAX_CONSOLE_LANGUAGE);
 	::printf("  --vulkan-validation                  Enable Vulkan validation.\n");
-	::printf("  --network-connected                  Use the host local network.\n");
+	::printf("  --network-connected                  Allow game DNS and LAN/internet sockets (default: off).\n");
 	::printf("  --emulate-psn                        Simulate PSN sign-in for compatibility.\n");
 	::printf("  --gpu-assisted-validation            Bounds-check shader accesses on the GPU.\n"
 	         "                                       Implies --vulkan-validation; very slow.\n");

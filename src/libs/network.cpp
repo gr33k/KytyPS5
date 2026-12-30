@@ -985,6 +985,10 @@ static void RemoveSocketFromEpolls(int id) {
 }
 
 static bool EnsureSocketBackend() {
+	// NetCtl's disconnected state alone does not prevent direct socket or DNS calls.
+	if (!Config::IsNetworkConnected()) {
+		return false;
+	}
 #if defined(_WIN32)
 	if (!g_winsock_initialized.load()) {
 		WSADATA data {};

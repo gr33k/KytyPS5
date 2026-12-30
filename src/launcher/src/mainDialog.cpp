@@ -181,7 +181,7 @@ private:
 
 QByteArray MainDialogPrivate::g_last_geometry;
 QByteArray MainDialogPrivate::g_last_state;
-bool       MainDialogPrivate::g_check_updates_on_startup = true;
+bool       MainDialogPrivate::g_check_updates_on_startup = false;
 int        MainDialogPrivate::g_theme                    = 0;
 QString    MainDialogPrivate::g_pkg_install_path;
 
@@ -1153,7 +1153,7 @@ void MainDialogPrivate::ReadSettings(QSettings& s) {
 
 	g_last_geometry = s.value(SETTINGS_MAIN_LAST_GEOMETRY, g_last_geometry).toByteArray();
 	g_last_state    = s.value(SETTINGS_MAIN_LAST_STATE, g_last_state).toByteArray();
-	g_check_updates_on_startup = s.value(SETTINGS_CHECK_UPDATES, true).toBool();
+	g_check_updates_on_startup = s.value(SETTINGS_CHECK_UPDATES, false).toBool();
 	g_theme = s.value(SETTINGS_THEME, 0).toInt();
 	if (g_theme < 0 || g_theme > 2) {
 		g_theme = 0;

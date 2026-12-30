@@ -1,4 +1,5 @@
 #include "compatibilityDatabase.h"
+#include "launcherNetwork.h"
 
 #include <QDebug>
 #include <QDir>
@@ -97,6 +98,7 @@ LoadResult Parse(const QByteArray& data) {
 }
 
 LoadResult DownloadOnce() {
+	if (!LauncherNetwork::allowed) return {};
 	QNetworkAccessManager manager;
 	QNetworkRequest       request(QUrl(QString::fromLatin1(URL)));
 	request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
@@ -179,10 +181,12 @@ void CompatibilityDatabase::Load() {
 		}
 	}
 
+	if (!LauncherNetwork::allowed) return;
 	auto* watcher = new QFutureWatcher<LoadResult>(this);
 	connect(watcher, &QFutureWatcher<LoadResult>::finished, this, [this, watcher]() {
 		const auto result = watcher->result();
 		watcher->deleteLater();
+		if (!LauncherNetwork::allowed) return;
 		if (!result.error.isEmpty()) {
 			qWarning() << "Could not refresh compatibility database:" << result.error;
 			return;

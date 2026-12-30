@@ -1,4 +1,5 @@
 #include "configurationListWidget.h"
+#include "launcherNetwork.h"
 #include "coverFlow.h"
 #include "controllerPreview.h"
 
@@ -432,6 +433,7 @@ void ConfigurationListWidget::WriteSettings() {
 	s->setValue(CONF_ADDONS_DIR, m_addons_dir);
 	s->setValue("library_view", static_cast<int>(CurrentView()));
 	s->setValue("cover_flow_last_played", m_start_at_last_played);
+	s->setValue("allow_online_features", LauncherNetwork::allowed.load());
 	s->setValue("grid_view", CurrentView() == View::Grid);
 	s->setValue("grid_icon_width", GridIconWidth());
 	s->remove(CONF_GAME_DIR);
@@ -484,6 +486,7 @@ void ConfigurationListWidget::ReadSettings() {
 	SetGridSize(qBound(128, s->value("grid_icon_width", 224).toInt(), 320));
 	const int previous = s->value("grid_view", false).toBool() ? 1 : 0;
 	m_start_at_last_played = s->value("cover_flow_last_played", true).toBool();
+	LauncherNetwork::allowed = s->value("allow_online_features", false).toBool();
 	SetView(static_cast<View>(qBound(0, s->value("library_view", previous).toInt(), 2)));
 	m_game_dirs = NormalizeGameDirectories(SettingsStringList(s->value(CONF_GAME_DIRS)));
 	if (m_game_dirs.isEmpty()) {

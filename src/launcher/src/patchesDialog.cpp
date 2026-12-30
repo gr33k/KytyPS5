@@ -1,4 +1,5 @@
 #include "patchesDialog.h"
+#include "launcherNetwork.h"
 
 #include "cheatFile.h"
 #include "configuration.h"
@@ -70,7 +71,7 @@ PatchesDialog::PatchesDialog(const Configuration& game, QWidget* parent)
 		   "</a> and <a href=\"https://github.com/TeeKay87/HEN-Cheats-Collection\">TeeKay87 / HEN "
 		   "Cheats Collection</a> and their contributors."),
 	    remote);
-	credits->setOpenExternalLinks(true);
+	credits->setOpenExternalLinks(LauncherNetwork::allowed.load());
 	credits->setWordWrap(true);
 	remote_layout->addWidget(credits);
 	auto* support = StatusLabel(remote);
@@ -193,7 +194,13 @@ PatchesDialog::PatchesDialog(const Configuration& game, QWidget* parent)
 		    m_import->setEnabled(error.isEmpty());
 	    });
 	Load();
-	LoadRemote();
+	if (LauncherNetwork::allowed) {
+		LoadRemote();
+	} else {
+		m_tabs->setCurrentIndex(1);
+		m_tabs->setTabEnabled(0, false);
+		m_tabs->setTabToolTip(0, tr("Enable online features in Global Settings → Network."));
+	}
 }
 
 void PatchesDialog::Load() {
@@ -250,6 +257,7 @@ void PatchesDialog::Save() {
 }
 
 void PatchesDialog::LoadRemote() {
+	if (!LauncherNetwork::allowed) return;
 	m_repository->CancelFetch();
 	m_files->clear();
 	m_remote_files.clear();
@@ -263,6 +271,7 @@ void PatchesDialog::LoadRemote() {
 }
 
 void PatchesDialog::PreviewRemote() {
+	if (!LauncherNetwork::allowed) return;
 	m_repository->CancelFetch();
 	m_preview->clear();
 	m_remote_document = {};

@@ -1,4 +1,5 @@
 #include "configurationEditDialog.h"
+#include "launcherNetwork.h"
 
 #include "common/emulatorConfig.h"
 #include "configuration.h"
@@ -128,6 +129,7 @@ ConfigurationEditDialog::ConfigurationEditDialog(Configuration& info, QWidget* p
     : QDialog(parent, Qt::WindowMaximizeButtonHint | Qt::WindowCloseButtonHint),
       m_ui(new Ui::ConfigurationEditDialog), m_info(info) {
 	m_ui->setupUi(this);
+	m_ui->launcher_network_group->hide();
 	MakeTabsScrollable();
 	InitGameDirectories();
 	m_ui->controller_group->setVisible(false);
@@ -434,6 +436,8 @@ void ConfigurationEditDialog::InitGameDirectories() {
 
 void ConfigurationEditDialog::SetGlobalSettings(const QStringList& dirs, const QString& addons_dir) {
 	m_global_settings = true;
+	m_ui->launcher_network_group->show();
+	m_ui->allow_online_features->setChecked(LauncherNetwork::allowed.load());
 	m_addons_dir_edit->setText(QDir::toNativeSeparators(addons_dir));
 	auto* menu = new QMenu(m_ui->settings_button);
 	menu->addAction(tr("Import..."), this, &ConfigurationEditDialog::ImportGameSettings);
@@ -641,6 +645,9 @@ void ConfigurationEditDialog::save() {
 	}
 
 	UpdateInfo(m_info, *m_ui, m_global_settings);
+	if (m_global_settings) {
+		LauncherNetwork::allowed = m_ui->allow_online_features->isChecked();
+	}
 
 	emit accept();
 }
@@ -648,6 +655,7 @@ void ConfigurationEditDialog::save() {
 void ConfigurationEditDialog::clear() {
 	Configuration default_info;
 	Init(default_info);
+	m_ui->allow_online_features->setChecked(false);
 
 	if (m_global_settings) {
 		emit PreviewControllerColor({});

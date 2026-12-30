@@ -1,4 +1,5 @@
 #include "updateChecker.h"
+#include "launcherNetwork.h"
 
 #include "kytyGitVersion.h"
 
@@ -167,6 +168,10 @@ void UpdateChecker::FetchRelease(const QUrl& url, std::function<void(UpdateRelea
 }
 
 void UpdateChecker::Check(bool manual) {
+	if (!LauncherNetwork::allowed) {
+		if (manual) QMessageBox::information(nullptr, tr("Offline"), tr("Enable online features in Global Settings → Network."));
+		return;
+	}
 	if (!IsSupported() || m_busy) {
 		return;
 	}

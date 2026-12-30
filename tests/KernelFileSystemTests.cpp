@@ -3234,7 +3234,11 @@ int main(int argc, char** argv) {
   TestAddContent(temporary.Path());
   TestRandomDevices();
   TestFileDescriptorFlags();
+  options.network_connected = true;
+  Config::Load(options);
   TestSharedDescriptorTable();
+  options.network_connected = false;
+  Config::Load(options);
   TestSessionSignalingDescriptors();
   CheckMountRoot(temporary.Path());
   CheckUnmappedPaths(temporary.Path());
@@ -3254,7 +3258,11 @@ int main(int argc, char** argv) {
   CheckSaveRename(temporary.Path(), "first-save");
   CheckSaveRename(temporary.Path(), "replacement-save");
   TestPosixRename(temporary.Path());
+  options.network_connected = true;
+  Config::Load(options);
   CheckSocketWakeup();
+  options.network_connected = false;
+  Config::Load(options);
   FileSystem::Shutdown();
   CheckEtherAddressFormatting();
 #if defined(__linux__)
