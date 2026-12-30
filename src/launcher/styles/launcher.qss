@@ -47,23 +47,43 @@ QToolBar#library_toolbar {
     border: 0;
     border-bottom: 1px solid palette(mid);
 }
-QToolBar#library_toolbar QToolButton {
-    padding: 5px 5px;
+QToolBar#library_toolbar::separator {
+    background: palette(mid);
+    width: 1px;
+    margin: 8px 4px;
+}
+QToolBar#library_toolbar > QToolButton {
+    padding: 5px;
     border: 1px solid transparent;
     border-radius: 4px;
 }
-QToolBar#library_toolbar QToolButton:hover {
+QToolBar#library_toolbar[spacious="true"] > QToolButton,
+QToolBar#library_toolbar[spacious="true"] QLineEdit#search_line_edit {
+    font-size: 14px;
+    padding: 7px 12px;
+    min-height: 24px;
+}
+QToolBar#library_toolbar[spacious="true"] > QToolButton {
+    min-width: 65px;
+}
+QToolBar#library_toolbar > QToolButton:hover {
     background: palette(midlight);
     border-color: palette(mid);
 }
-QToolBar#library_toolbar QToolButton::menu-indicator {
+QToolBar#library_toolbar > QToolButton:focus {
+    border-color: palette(highlight);
+}
+QToolBar#library_toolbar > QToolButton::menu-indicator {
     subcontrol-position: right center;
 }
-QToolBar#library_toolbar QToolButton[popupMode="2"] {
+QToolBar#library_toolbar > QToolButton[popupMode="2"] {
     padding-right: 13px;
 }
-QToolBar#library_toolbar QToolButton:checked,
-QToolBar#library_toolbar QToolButton:pressed {
+QToolBar#library_toolbar[spacious="true"] > QToolButton[popupMode="2"] {
+    padding-right: 20px;
+}
+QToolBar#library_toolbar > QToolButton:checked,
+QToolBar#library_toolbar > QToolButton:pressed {
     background: palette(highlight);
     color: palette(highlighted-text);
 }

@@ -527,9 +527,26 @@ void MainDialogPrivate::BuildChrome() {
 	qobject_cast<QToolButton*>(m_toolbar->widgetForAction(more_action))->setPopupMode(
 	    QToolButton::InstantPopup);
 	const auto fit_toolbar = [=, this]() {
-		const bool compact = window->width() < 950;
-		m_toolbar->setToolButtonStyle(window->width() < 1090 ? Qt::ToolButtonTextOnly
-		                                                     : Qt::ToolButtonTextBesideIcon);
+		const int width = window->width();
+		const bool spacious = width >= 1400;
+		const bool compact = width < 910;
+		const auto style = width < 1090 ? Qt::ToolButtonTextOnly : Qt::ToolButtonTextBesideIcon;
+		m_toolbar->setToolButtonStyle(style);
+		// Keep one density for the whole row. Reapply the style only on a
+		// breakpoint change, never on each pixel of a window drag.
+		if (m_toolbar->property("spacious").toBool() != spacious) {
+			m_toolbar->setProperty("spacious", spacious);
+			m_toolbar->setIconSize(spacious ? QSize(24, 24) : QSize(20, 20));
+			auto* search = m_ui->widget->SearchField();
+			search->setMinimumWidth(spacious ? 220 : 140);
+			search->setMaximumWidth(spacious ? 360 : 320);
+			for (auto* widget: m_toolbar->findChildren<QWidget*>()) {
+				widget->style()->unpolish(widget);
+				widget->style()->polish(widget);
+				widget->updateGeometry();
+			}
+			UpdateToolbarIcons();
+		}
 		if (compact && m_toolbar->actions().contains(action_rescan)) {
 			for (auto* action: {action_rescan, m_action_edit, action_inputs, action_global}) {
 				m_toolbar->removeAction(action);
