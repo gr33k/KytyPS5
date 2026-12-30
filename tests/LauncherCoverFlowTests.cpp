@@ -38,7 +38,14 @@ private slots:
 		QApplication::sendEvent(&flow, &wheel);
 		QCOMPARE(library.currentIndex().row(), 0);
 		QSignalSpy fullscreen(&flow, &CoverFlow::ToggleFullscreen);
+		// The old corner label must no longer intercept clicks.
 		QTest::mouseClick(&flow, Qt::LeftButton, Qt::NoModifier, QPoint(900, 28));
+		QCOMPARE(fullscreen.count(), 0);
+		QTest::mouseClick(&flow, Qt::LeftButton, Qt::NoModifier, QPoint(421, 32));
+		QCOMPARE(library.currentIndex().row(), 1);
+		QTest::mouseClick(&flow, Qt::LeftButton, Qt::NoModifier, QPoint(326, 32));
+		QCOMPARE(library.currentIndex().row(), 0);
+		QTest::mouseClick(&flow, Qt::LeftButton, Qt::NoModifier, QPoint(586, 32));
 		QCOMPARE(fullscreen.count(), 1);
 		QTest::keyClick(&flow, Qt::Key_Left);
 		QCOMPARE(library.currentIndex().row(), 6);
