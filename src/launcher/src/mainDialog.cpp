@@ -159,7 +159,11 @@ private:
 	QAction*  m_action_patches       = nullptr;
 	QAction*  m_action_trophies      = nullptr;
 	QAction*  m_action_trophy_overview = nullptr;
-	QAction*  m_action_grid_view     = nullptr;
+	QAction*  m_action_view          = nullptr;
+	QAction*  m_fullscreen           = nullptr;
+	bool      m_was_maximized        = false;
+	bool      m_show_toolbar         = true;
+	bool      m_show_status          = true;
 	QAction*  m_action_updates       = nullptr;
 	QAction*  m_action_check_startup = nullptr;
 	QMenu*    m_menu_columns         = nullptr;
@@ -355,6 +359,7 @@ void MainDialogPrivate::BuildChrome() {
 	action_find->setStatusTip(tr("Search the game list"));
 	connect(action_find, &QAction::triggered, this,
 	        [this]() {
+		        if (m_fullscreen->isChecked()) m_fullscreen->setChecked(false);
 		        m_toolbar->show();
 		        auto* search = m_ui->widget->SearchField();
 		        search->setFocus(Qt::ShortcutFocusReason);
@@ -486,19 +491,13 @@ void MainDialogPrivate::BuildChrome() {
 	auto* spacer_action = m_toolbar->addWidget(spacer);
 	m_toolbar->addWidget(m_ui->widget->SearchField());
 	m_toolbar->addSeparator();
-	auto* action_grid_view = new QAction(QIcon(QStringLiteral(":/icons/grid-view.svg")),
-	                                     tr("Grid View"), window);
-	action_grid_view->setStatusTip(tr("Toggle grid view"));
-	action_grid_view->setIconText(tr("Grid"));
-	action_grid_view->setCheckable(true);
-	action_grid_view->setChecked(m_ui->widget->IsGridView());
-	connect(action_grid_view, &QAction::toggled, m_ui->widget,
-	        &ConfigurationListWidget::SetGridView);
-	m_action_grid_view = action_grid_view;
-	menu_view->addAction(action_grid_view);
-	m_toolbar->addAction(action_grid_view);
-	connect(action_grid_view, &QAction::toggled, m_ui->widget,
-	        &ConfigurationListWidget::WriteSettings);
+	using View = ConfigurationListWidget::View;
+	auto* layouts = new QMenu(tr("View"), window);
+	m_action_view = layouts->menuAction();
+	m_action_view->setToolTip(tr("Choose List, Grid or Cover Flow"));
+	m_toolbar->addAction(m_action_view);
+	qobject_cast<QToolButton*>(m_toolbar->widgetForAction(m_action_view))->setPopupMode(
+	    QToolButton::InstantPopup);
 
 	auto* grid_size_slider = new QSlider(Qt::Horizontal, window);
 	grid_size_slider->setObjectName(QStringLiteral("grid_size_slider"));
@@ -562,8 +561,62 @@ void MainDialogPrivate::BuildChrome() {
 	};
 	connect(window, &MainDialog::Resize, this, fit_toolbar);
 	fit_toolbar();
-	grid_slider_action->setVisible(m_ui->widget->IsGridView());
-	connect(action_grid_view, &QAction::toggled, grid_slider_action, &QAction::setVisible);
+	auto* modes = new QActionGroup(window);
+	modes->setExclusive(true);
+	menu_view->addSeparator();
+	const auto add_view = [&](const QString& text, View mode, Qt::Key key) {
+		auto* action = layouts->addAction(text);
+		action->setActionGroup(modes);
+		action->setCheckable(true);
+		action->setShortcut(QKeySequence(Qt::ControlModifier | key));
+		menu_view->addAction(action);
+		window->addAction(action);
+		if (m_ui->widget->CurrentView() == mode) {
+			action->setChecked(true);
+			m_action_view->setIconText(text);
+		}
+		connect(action, &QAction::triggered, this, [this, mode, text, grid_slider_action]() {
+			if (mode != View::Flow && m_fullscreen->isChecked()) m_fullscreen->setChecked(false);
+			m_ui->widget->SetView(mode);
+			m_action_view->setIconText(text);
+			grid_slider_action->setVisible(mode == View::Grid);
+			m_ui->widget->WriteSettings();
+		});
+		return action;
+	};
+	add_view(tr("List"), View::List, Qt::Key_1);
+	add_view(tr("Grid"), View::Grid, Qt::Key_2);
+	auto* flow = add_view(tr("Cover Flow"), View::Flow, Qt::Key_3);
+	grid_slider_action->setVisible(m_ui->widget->CurrentView() == View::Grid);
+	m_fullscreen = menu_view->addAction(tr("Fullscreen Cover Flow"));
+	m_fullscreen->setCheckable(true);
+	m_fullscreen->setShortcut(QKeySequence(Qt::Key_F11));
+	window->addAction(m_fullscreen);
+	connect(m_ui->widget, &ConfigurationListWidget::ToggleFullscreen, m_fullscreen, &QAction::toggle);
+	auto* exit_fullscreen = new QAction(window);
+	exit_fullscreen->setShortcut(QKeySequence(Qt::Key_Escape));
+	exit_fullscreen->setEnabled(false);
+	window->addAction(exit_fullscreen);
+	connect(exit_fullscreen, &QAction::triggered, this, [this]() { m_fullscreen->setChecked(false); });
+	connect(m_fullscreen, &QAction::toggled, this, [this, window, flow, exit_fullscreen](bool enabled) {
+		exit_fullscreen->setEnabled(enabled);
+		if (enabled) {
+			m_was_maximized = window->isMaximized();
+			m_show_toolbar = m_toolbar->isVisible();
+			m_show_status = window->statusBar()->isVisible();
+			flow->trigger();
+			window->menuBar()->hide();
+			m_toolbar->hide();
+			window->statusBar()->hide();
+			window->showFullScreen();
+		} else {
+			if (m_was_maximized) window->showMaximized();
+			else window->showNormal();
+			window->menuBar()->show();
+			m_toolbar->setVisible(m_show_toolbar);
+			window->statusBar()->setVisible(m_show_status);
+		}
+	});
 	connect(grid_size_slider, &QSlider::valueChanged, this, [this, grid_size_slider]() {
 		if (!grid_size_slider->isSliderDown()) m_ui->widget->WriteSettings();
 	});
@@ -596,6 +649,7 @@ void MainDialogPrivate::BuildChrome() {
 }
 
 void MainDialogPrivate::SaveWindowState() {
+	if (m_fullscreen && m_fullscreen->isChecked()) return;
 	g_last_geometry = m_main_dialog->saveGeometry();
 	g_last_state    = m_main_dialog->saveState();
 	m_ui->widget->WriteSettings();
@@ -657,8 +711,8 @@ void MainDialogPrivate::UpdateToolbarIcons() {
 	if (m_action_trophy_overview != nullptr) {
 		m_action_trophy_overview->setIcon(tinted(QStringLiteral(":/icons/trophy.svg")));
 	}
-	if (m_action_grid_view != nullptr) {
-		m_action_grid_view->setIcon(tinted(QStringLiteral(":/icons/grid-view.svg")));
+	if (m_action_view != nullptr) {
+		m_action_view->setIcon(tinted(QStringLiteral(":/icons/grid-view.svg")));
 	}
 }
 

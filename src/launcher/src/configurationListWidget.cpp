@@ -1,4 +1,6 @@
 #include "configurationListWidget.h"
+#include "coverFlow.h"
+#include "controllerPreview.h"
 
 #include "additionalContentDialog.h"
 #include "cheatFile.h"
@@ -224,6 +226,16 @@ ConfigurationListWidget::ConfigurationListWidget(QWidget* parent)
 	m_ui->cfgs_list->setColumnWidth(GAME_COMMENT_COLUMN, 240);
 	m_ui->cfgs_list->sortItems(GAME_NAME_COLUMN, Qt::AscendingOrder);
 	SetupGameGrid(m_ui->cfgs_list, m_ui->cfgs_grid);
+	m_flow = new CoverFlow(m_ui->cfgs_list, m_ui->game_views);
+	m_ui->game_views->addWidget(m_flow);
+	connect(m_flow, &CoverFlow::Activate, this, [this]() {
+		if (m_run_enabled && m_selected_item) emit Run();
+	});
+	connect(m_flow, &CoverFlow::ToggleFullscreen, this, &ConfigurationListWidget::ToggleFullscreen);
+	connect(m_flow, &CoverFlow::Context, this, &ConfigurationListWidget::ShowContextMenu);
+	connect(m_search, &QLineEdit::returnPressed, this, [this]() {
+		if (CurrentView() == View::Flow) m_flow->setFocus();
+	});
 	m_ui->cfgs_grid->setContextMenuPolicy(Qt::CustomContextMenu);
 
 	connect(m_ui->cfgs_list, &QTreeWidget::currentItemChanged, this,
@@ -285,17 +297,38 @@ void ConfigurationListWidget::SetColumnVisible(int column, bool visible) {
 	WriteSettings();
 }
 
-bool ConfigurationListWidget::IsGridView() const {
-	return m_ui->game_views->currentWidget() == m_ui->cfgs_grid;
+void ConfigurationListWidget::SetControllerPreview(ControllerPreview* preview) {
+	m_controller_preview = preview;
+	m_flow->SetController(preview);
+	preview->SetNavigationEnabled(CurrentView() == View::Flow);
+}
+
+ConfigurationListWidget::View ConfigurationListWidget::CurrentView() const {
+	if (m_ui->game_views->currentWidget() == m_flow) return View::Flow;
+	return m_ui->game_views->currentWidget() == m_ui->cfgs_grid ? View::Grid : View::List;
 }
 
 int ConfigurationListWidget::GridIconWidth() const {
 	return m_ui->cfgs_grid->iconSize().width();
 }
 
-void ConfigurationListWidget::SetGridView(bool enabled) {
-	auto* view = enabled ? static_cast<QAbstractItemView*>(m_ui->cfgs_grid) : m_ui->cfgs_list;
+void ConfigurationListWidget::SetView(View mode) {
+	if (m_controller_preview) m_controller_preview->SetNavigationEnabled(mode == View::Flow);
+	if (mode == View::Flow) {
+		if (CurrentView() == View::Flow) {
+			m_flow->setFocus();
+			return;
+		}
+		m_ui->game_views->SetBackgroundImage({});
+		m_ui->game_views->setCurrentWidget(m_flow);
+		m_flow->setFocus();
+		RefreshFlow();
+		return;
+	}
+	++m_flow_generation;
+	auto* view = mode == View::Grid ? static_cast<QAbstractItemView*>(m_ui->cfgs_grid) : m_ui->cfgs_list;
 	m_ui->game_views->setCurrentWidget(view);
+	m_ui->game_views->SetBackgroundImage(m_selected_item ? m_selected_item->GetInfo().basedir : QString());
 	view->setCurrentIndex(view->currentIndex().siblingAtColumn(GAME_NAME_COLUMN));
 	view->scrollTo(view->currentIndex());
 	view->setFocus();
@@ -335,7 +368,8 @@ void ConfigurationListWidget::WriteSettings() {
 	m_game_dirs = NormalizeGameDirectories(m_game_dirs);
 	s->setValue(CONF_GAME_DIRS, m_game_dirs);
 	s->setValue(CONF_ADDONS_DIR, m_addons_dir);
-	s->setValue("grid_view", IsGridView());
+	s->setValue("library_view", static_cast<int>(CurrentView()));
+	s->setValue("grid_view", CurrentView() == View::Grid);
 	s->setValue("grid_icon_width", GridIconWidth());
 	s->remove(CONF_GAME_DIR);
 	s->endGroup();
@@ -385,7 +419,8 @@ void ConfigurationListWidget::ReadSettings() {
 
 	s->beginGroup(CONF_LAUNCHER);
 	SetGridSize(qBound(128, s->value("grid_icon_width", 224).toInt(), 320));
-	SetGridView(s->value("grid_view", false).toBool());
+	const int previous = s->value("grid_view", false).toBool() ? 1 : 0;
+	SetView(static_cast<View>(qBound(0, s->value("library_view", previous).toInt(), 2)));
 	m_game_dirs = NormalizeGameDirectories(SettingsStringList(s->value(CONF_GAME_DIRS)));
 	if (m_game_dirs.isEmpty()) {
 		m_game_dirs = NormalizeGameDirectories(SettingsStringList(s->value(CONF_GAME_DIR)));
@@ -865,8 +900,15 @@ void ConfigurationListWidget::FinishScan() {
 			break;
 		}
 	}
+	if (!selected_item && CurrentView() == View::Flow) {
+		for (int i = 0; i < m_ui->cfgs_list->topLevelItemCount(); ++i) {
+			auto* item = static_cast<ConfigurationItem*>(m_ui->cfgs_list->topLevelItem(i));
+			if (!item->isHidden()) { selected_item = item; break; }
+		}
+	}
 	m_ui->cfgs_list->setCurrentItem(selected_item);
 	SelectItem(selected_item);
+	if (CurrentView() == View::Flow && !selected_item) m_flow->Refresh();
 }
 
 void ConfigurationListWidget::edit_configuration() {
@@ -1284,12 +1326,33 @@ void ConfigurationListWidget::filter_configurations(const QString& text) {
 		m_ui->cfgs_list->setCurrentItem(nullptr);
 		SelectItem(nullptr);
 	}
+	if (CurrentView() == View::Flow && !m_ui->cfgs_list->signalsBlocked()) m_flow->Refresh();
+}
+
+void ConfigurationListWidget::RefreshFlow() {
+	const auto generation = ++m_flow_generation;
+	m_flow->Refresh();
+	if (!m_selected_item || generation != m_flow_generation) return;
+	const auto base = m_selected_item->GetInfo().basedir;
+	const auto status = m_selected_item->GetStatusCombo()->currentText();
+	m_flow->SetDetails(base, status, {});
+	QTimer::singleShot(350, this, [this, generation, base, status]() {
+		if (generation != m_flow_generation || !m_selected_item) return;
+		auto* watcher = new QFutureWatcher<QString>(this);
+		connect(watcher, &QFutureWatcher<QString>::finished, this, [this, watcher, generation, base, status]() {
+			watcher->deleteLater();
+			if (generation == m_flow_generation) m_flow->SetDetails(base, status, watcher->result());
+		});
+		watcher->setFuture(TrophyViewerDialog::ProgressText(*CreateConfiguration(*m_selected_item),
+		                                                  m_runtime_directory));
+	});
 }
 
 void ConfigurationListWidget::SelectItem(QTreeWidgetItem* witem) {
 	auto* item = static_cast<ConfigurationItem*>(witem);
 	if (item == nullptr) {
 		m_selected_item = nullptr;
+		++m_flow_generation;
 		m_ui->game_views->SetBackgroundImage({});
 		emit Select();
 		return;
@@ -1297,7 +1360,8 @@ void ConfigurationListWidget::SelectItem(QTreeWidgetItem* witem) {
 
 
 	m_selected_item = item;
-	m_ui->game_views->SetBackgroundImage(item->GetInfo().basedir);
+	if (CurrentView() == View::Flow) RefreshFlow();
+	else m_ui->game_views->SetBackgroundImage(item->GetInfo().basedir);
 
 	emit Select();
 }

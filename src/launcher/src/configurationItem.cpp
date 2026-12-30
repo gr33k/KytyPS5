@@ -24,6 +24,8 @@
 #include <QWheelEvent>
 #include <QWidget>
 #include <QtConcurrentRun>
+#include <QThreadPool>
+#include <atomic>
 
 namespace {
 
@@ -171,8 +173,14 @@ ConfigurationItem::ConfigurationItem(std::unique_ptr<Configuration> info, QTreeW
 		}
 		watcher->deleteLater();
 	});
-	watcher->setFuture(QtConcurrent::run([path = m_info->basedir]() -> qint64 {
-		if (path.isEmpty()) {
+	// Network directory walks can occupy every global worker before the
+	// visible covers, backdrops and trophy requests get a chance to run.
+	static QThreadPool size_pool;
+	size_pool.setMaxThreadCount(2);
+	auto canceled = std::make_shared<std::atomic_bool>(false);
+	connect(this, &QObject::destroyed, [canceled]() { canceled->store(true); });
+	watcher->setFuture(QtConcurrent::run(&size_pool, [path = m_info->basedir, canceled]() -> qint64 {
+		if (path.isEmpty() || canceled->load()) {
 			return -1;
 		}
 		const QFileInfo info(path);
@@ -185,7 +193,7 @@ ConfigurationItem::ConfigurationItem(std::unique_ptr<Configuration> info, QTreeW
 		qint64       bytes = 0;
 		QDirIterator files(path, QDir::Files | QDir::Hidden | QDir::System | QDir::NoSymLinks,
 		                   QDirIterator::Subdirectories);
-		while (files.hasNext()) {
+		while (!canceled->load() && files.hasNext()) {
 			files.next();
 			if (files.fileInfo().isFile()) {
 				bytes += files.fileInfo().size();
@@ -224,12 +232,23 @@ void ConfigurationItem::Update(bool reload_icon) {
 		auto* watcher = new QFutureWatcher<QImage>(this);
 		connect(watcher, &QFutureWatcher<QImage>::finished, this, [this, watcher]() {
 			watcher->deleteLater();
-			m_icon = QIcon(QPixmap::fromImage(watcher->result()));
+			const auto image = watcher->result();
+			m_icon = image.isNull() ? QIcon() : QIcon(QPixmap::fromImage(image));
 			UpdateIcon();
 		});
 		watcher->setFuture(QtConcurrent::run([base = m_info->basedir]() {
-			return QImage::fromData(GameContent::ReadFile(
+			auto image = QImage::fromData(GameContent::ReadFile(
 			    base, QStringLiteral("sce_sys/icon0.png"), GameContent::MaxImageSize));
+			if (image.isNull()) {
+				image = QImage::fromData(GameContent::ReadFile(
+				    base, QStringLiteral("sce_sys/pic0.png"), GameContent::MaxImageSize));
+				if (!image.isNull()) {
+					const int side = qMin(image.width(), image.height());
+					image = image.copy((image.width()-side)/2, (image.height()-side)/2, side, side)
+					            .scaledToWidth(512, Qt::SmoothTransformation);
+				}
+			}
+			return image;
 		}));
 	}
 	UpdateIcon();
@@ -290,6 +309,7 @@ void ConfigurationItem::SetCompatibilityEditable(bool editable) {
 }
 
 void ConfigurationItem::UpdateIcon() {
+	setData(NameColumn, Qt::UserRole + 2, m_icon.isNull());
 	if (!m_icon.isNull()) {
 		setIcon(NameColumn, m_icon);
 		return;

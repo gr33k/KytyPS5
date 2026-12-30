@@ -20,6 +20,7 @@ public:
 
 	void SetColor(const QString& color);
 	void SetPreviewEnabled(bool enabled);
+	void SetNavigationEnabled(bool enabled);
 	void Stop();
 	void SetSuspended(bool suspended);
 
@@ -43,6 +44,7 @@ private:
 	QMap<SDL_JoystickID, SDL_Gamepad*> m_gamepads;
 	QColor                             m_color;
 	bool                               m_preview_enabled = false;
+	bool                               m_navigation_enabled = false;
 	bool                               m_suspended       = false;
 	QSet<QString>                      m_pressed;
 	QSet<QString>                      m_raw_pressed;

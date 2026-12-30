@@ -9,6 +9,7 @@
 #include <QImage>
 #include <QScrollBar>
 #include <QTemporaryDir>
+#include <QtCore/qtestsupport_core.h>
 
 #include <cstdio>
 #include <cstdlib>
@@ -78,7 +79,8 @@ int main(int argc, char **argv) {
   host.resize(480, 360);
   views->SetBackgroundImage(game.path());
   host.show();
-  QApplication::processEvents();
+  Check(QTest::qWaitFor([views]() { return views->HasBackgroundImage(); }, 5000),
+        "asynchronous background load timed out");
   const QPoint empty(views->width() - 60, views->height() - 30);
 
   Check(ShowsBackground(views->grab().toImage().pixelColor(empty)),

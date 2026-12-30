@@ -78,12 +78,17 @@ void ControllerPreview::SetColor(const QString& color) {
 
 void ControllerPreview::SetPreviewEnabled(bool enabled) {
 	m_preview_enabled = enabled;
-	m_timer.setInterval(enabled ? 16 : 100);
+	UpdateRunning();
+}
+
+void ControllerPreview::SetNavigationEnabled(bool enabled) {
+	m_navigation_enabled = enabled;
 	UpdateRunning();
 }
 
 void ControllerPreview::Stop() {
 	m_preview_enabled = false;
+	m_navigation_enabled = false;
 	m_color           = {};
 	UpdateRunning();
 }
@@ -96,7 +101,10 @@ void ControllerPreview::SetSuspended(bool suspended) {
 }
 
 void ControllerPreview::UpdateRunning() {
-	if (!m_suspended && (m_preview_enabled || m_color.isValid())) {
+	const bool polling = m_preview_enabled || m_navigation_enabled;
+	const int interval = polling ? 16 : 100;
+	if (m_timer.interval() != interval) m_timer.setInterval(interval);
+	if (!m_suspended && (polling || m_color.isValid())) {
 		if (m_timer.isActive()) {
 			return;
 		}

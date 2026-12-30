@@ -32,6 +32,7 @@ inline constexpr int GAME_COMMENT_COLUMN          = 7;
 class GameViews: public QStackedWidget {
 public:
 	using QStackedWidget::QStackedWidget;
+	bool HasBackgroundImage() const { return !m_source.isNull(); }
 
 	void SetBackgroundImage(const QString& key) {
 		if (m_path == key) {

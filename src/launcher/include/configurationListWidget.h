@@ -16,6 +16,7 @@ struct LibraryEntry;
 class ConfigurationItem;
 class CompatibilityDatabase;
 class ControllerPreview;
+class CoverFlow;
 class QLineEdit;
 class QTreeWidgetItem;
 
@@ -32,7 +33,7 @@ public:
 
 	void SetRunEnabled(bool flag) { m_run_enabled = flag; }
 	void SetRuntimeDirectory(const QString& directory) { m_runtime_directory = directory; }
-	void SetControllerPreview(ControllerPreview* preview) { m_controller_preview = preview; }
+	void SetControllerPreview(ControllerPreview* preview);
 
 	[[nodiscard]] const ConfigurationItem* GetSelectedItem() const { return m_selected_item; }
 	ConfigurationItem*                     GetSelectedItem() { return m_selected_item; }
@@ -56,9 +57,10 @@ public:
 	QString GetColumnTitle(int column) const;
 	bool IsColumnVisible(int column) const;
 	void SetColumnVisible(int column, bool visible);
-	bool IsGridView() const;
+	enum class View { List, Grid, Flow };
+	View CurrentView() const;
 	int GridIconWidth() const;
-	void SetGridView(bool enabled);
+	void SetView(View view);
 	void SetGridSize(int width);
 
 signals:
@@ -66,6 +68,7 @@ signals:
 	void Run(const QString& activity = {});
 	void Select();
 	void Scanning(bool active);
+	void ToggleFullscreen();
 	void PreviewControllerColor(const QString& color);
 
 public slots:
@@ -87,6 +90,9 @@ public slots:
 
 private:
 	void FinishScan();
+	void RefreshFlow();
+	CoverFlow* m_flow = nullptr;
+	quint64 m_flow_generation = 0;
 	QFutureWatcher<std::vector<LibraryEntry>>* m_scan = nullptr;
 	void               SelectItem(QTreeWidgetItem* witem);
 	void               ShowContextMenu(QTreeWidgetItem* witem);

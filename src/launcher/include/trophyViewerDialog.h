@@ -2,6 +2,7 @@
 #define TROPHY_VIEWER_DIALOG_H
 
 #include <QDialog>
+#include <QFuture>
 
 #include <vector>
 
@@ -12,6 +13,7 @@ class Configuration;
 class TrophyViewerDialog: public QDialog {
 public:
 	explicit TrophyViewerDialog(QWidget* parent = nullptr);
+	static QFuture<QString> ProgressText(const Configuration& info, const QString& runtime);
 
 	static void ShowForGame(const Configuration* info, const QString& runtime_directory,
 	                        QWidget* parent);

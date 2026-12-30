@@ -310,6 +310,14 @@ QImage LoadGameArt(const TrophyGame& game, int height) {
 
 } // namespace
 
+QFuture<QString> TrophyViewerDialog::ProgressText(const Configuration& info, const QString& runtime) {
+	return QtConcurrent::run([game = TrophyGame(info), runtime]() {
+		const auto reader = Common::OpenArchive(GameContent::ToPath(game.base));
+		const auto progress = GetGameProgress(game, runtime);
+		return progress.total ? tr("Trophies %1/%2").arg(progress.earned).arg(progress.total) : QString();
+	});
+}
+
 void TrophyViewerDialog::ShowOverview(const std::vector<const Configuration*>& games,
                                       const QString& runtime_directory, QWidget* parent) {
 	QDialog dialog(parent);

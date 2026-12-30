@@ -1,5 +1,5 @@
 
-find_package(Qt6 6.8 COMPONENTS Concurrent Network Widgets REQUIRED)
+find_package(Qt6 6.8 COMPONENTS Concurrent Network Widgets OpenGLWidgets REQUIRED)
 add_subdirectory("${KYTY_SOURCE_DIR}/updater" "${CMAKE_CURRENT_BINARY_DIR}/updater")
 
 set(CMAKE_AUTOUIC_SEARCH_PATHS forms)
@@ -22,7 +22,7 @@ add_executable(launcher WIN32
 )
 
 
-target_link_libraries(launcher Qt6::Concurrent Qt6::Network Qt6::Widgets Vulkan::Headers SDL3::SDL3-static
+target_link_libraries(launcher Qt6::Concurrent Qt6::Network Qt6::Widgets Qt6::OpenGLWidgets Vulkan::Headers SDL3::SDL3-static
 	LibAtrac9 kyty_git_version common FFmpeg::ffmpeg)
 if(LINUX)
 	find_package(Qt6 COMPONENTS DBus REQUIRED)
@@ -45,9 +45,20 @@ add_executable(launcher_game_views_tests EXCLUDE_FROM_ALL
 	resources.qrc
 	$<IF:$<BOOL:${WIN32}>,launcher.rc,>
 )
-target_link_libraries(launcher_game_views_tests Qt6::Widgets common)
+target_link_libraries(launcher_game_views_tests Qt6::Widgets Qt6::Concurrent common)
 target_include_directories(launcher_game_views_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
 set_target_properties(launcher_game_views_tests PROPERTIES AUTOUIC ON AUTORCC ON)
+
+find_package(Qt6Test QUIET)
+if(TARGET Qt6::Test)
+	add_executable(launcher_cover_flow_tests EXCLUDE_FROM_ALL
+		"${KYTY_TESTS_DIR}/LauncherCoverFlowTests.cpp"
+		include/coverFlow.h include/controllerPreview.h
+		src/coverFlow.cpp src/controllerPreview.cpp src/gameContent.cpp)
+	target_link_libraries(launcher_cover_flow_tests Qt6::Test Qt6::OpenGLWidgets Qt6::Concurrent SDL3::SDL3-static common)
+	target_include_directories(launcher_cover_flow_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+	set_target_properties(launcher_cover_flow_tests PROPERTIES AUTOMOC ON)
+endif()
 
 add_executable(launcher_cheat_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/LauncherCheatTests.cpp"
