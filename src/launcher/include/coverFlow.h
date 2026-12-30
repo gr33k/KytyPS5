@@ -47,7 +47,10 @@ private:
 	QVariantAnimation m_slide, m_fade;
 	QVariantAnimation m_navigation;
 	QTimer m_dismiss;
-	bool m_hover_exit = false;
+	enum class Hint { None, Previous, Next, Fullscreen };
+	Hint NavigationHit(const QPointF& point) const;
+	Hint m_hover = Hint::None;
+	QRectF m_previous_button, m_next_button;
 	QPixmap m_previous, m_backdrop;
 	QColor m_accent{85, 158, 255};
 	QString m_base, m_status, m_trophies;

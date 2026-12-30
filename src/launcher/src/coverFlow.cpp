@@ -27,7 +27,7 @@ CoverFlow::CoverFlow(QTreeWidget* library, QWidget* parent)
 	m_dismiss.setSingleShot(true);
 	m_dismiss.setInterval(3200);
 	connect(&m_dismiss, &QTimer::timeout, this, [this]() {
-		if (!window()->isFullScreen() || m_hover_exit) return;
+		if (!window()->isFullScreen() || m_hover != Hint::None) return;
 		m_navigation.setDirection(QAbstractAnimation::Backward);
 		m_navigation.start();
 	});
@@ -200,18 +200,33 @@ int CoverFlow::Hit(const QPointF& point) const {
 }
 
 void CoverFlow::ShowNavigation() {
+	m_hover = Hint::None;
+	unsetCursor();
+	m_navigation.stop();
+	m_navigation.setCurrentTime(0);
 	m_navigation.setDirection(QAbstractAnimation::Forward);
-	if (m_navigation.currentTime() < m_navigation.duration()) m_navigation.start();
+	m_navigation.start();
 	m_dismiss.start();
+}
+
+CoverFlow::Hint CoverFlow::NavigationHit(const QPointF& point) const {
+	if (m_previous_button.contains(point)) return Hint::Previous;
+	if (m_next_button.contains(point)) return Hint::Next;
+	if (m_full.contains(point)) return Hint::Fullscreen;
+	return Hint::None;
 }
 
 void CoverFlow::mouseMoveEvent(QMouseEvent* event) {
 	const auto point = event->position();
-	if (window()->isFullScreen() && point.y() < 84) ShowNavigation();
-	const bool hover = m_full.contains(point);
-	if (hover != m_hover_exit) {
-		m_hover_exit = hover;
-		if (hover) setCursor(Qt::PointingHandCursor);
+	if (window()->isFullScreen() && point.y() < 84) {
+		m_navigation.setDirection(QAbstractAnimation::Forward);
+		if (m_navigation.currentTime() < m_navigation.duration()) m_navigation.start();
+		m_dismiss.start();
+	}
+	const auto hover = NavigationHit(point);
+	if (hover != m_hover) {
+		m_hover = hover;
+		if (hover != Hint::None) setCursor(Qt::PointingHandCursor);
 		else {
 			unsetCursor();
 			m_dismiss.start();
@@ -222,7 +237,7 @@ void CoverFlow::mouseMoveEvent(QMouseEvent* event) {
 }
 
 void CoverFlow::leaveEvent(QEvent* event) {
-	m_hover_exit = false;
+	m_hover = Hint::None;
 	unsetCursor();
 	m_dismiss.start();
 	update();
@@ -231,7 +246,12 @@ void CoverFlow::leaveEvent(QEvent* event) {
 
 void CoverFlow::mousePressEvent(QMouseEvent* event) {
 	const auto point = event->position();
-	if (m_full.contains(point)) { emit ToggleFullscreen(); return; }
+	switch (NavigationHit(point)) {
+		case Hint::Previous: Move(-1); return;
+		case Hint::Next: Move(1); return;
+		case Hint::Fullscreen: emit ToggleFullscreen(); return;
+		case Hint::None: break;
+	}
 	if (m_left.contains(point)) { Move(-1); return; }
 	if (m_right.contains(point)) { Move(1); return; }
 	const int hit = Hit(point);
@@ -281,21 +301,22 @@ void CoverFlow::paintGL() {
 	const bool populated = m_index >= 0 && !m_rows.isEmpty() && m_tree->currentItem();
 	const qreal opacity = full ? m_navigation.currentValue().toReal() : 1.;
 	m_full = {};
+	m_previous_button = m_next_button = {};
 	if (opacity > 0.) {
 		p.save();
 		p.setOpacity(opacity);
 		const qreal size = qBound(.85, h / 900., 1.24);
-		const qreal width = populated ? 402 : 158;
+		const qreal width = populated ? 408 : 158;
 		const QPointF origin(cx - width * size / 2., (16 - 8 * (1 - opacity)) * size);
 		p.translate(origin);
 		p.scale(size, size);
 		const QRectF panel(0, 0, width, 44);
 		p.setPen(Qt::NoPen);
 		p.setBrush(QColor(0, 0, 0, 52));
-		p.drawRoundedRect(panel.translated(0, 3), 22, 22);
+		p.drawRoundedRect(panel.translated(0, 3), 12, 12);
 		p.setPen(QPen(QColor(255, 255, 255, 46), 1));
 		p.setBrush(QColor(10, 15, 26, 217));
-		p.drawRoundedRect(panel, 22, 22);
+		p.drawRoundedRect(panel, 12, 12);
 		const auto key = [&](qreal x, qreal span, const QString& label) {
 			const QRectF cap(x, 10, span, 24);
 			p.setPen(QPen(QColor(255, 255, 255, 55), 1));
@@ -304,20 +325,30 @@ void CoverFlow::paintGL() {
 			text(cap, label, 12, true, Qt::white);
 		};
 		if (populated) {
-			key(14, 26, QStringLiteral("←"));
-			key(45, 26, QStringLiteral("→"));
-			text({76, 0, 62, 44}, tr("Browse"), 13, true, Qt::white);
+			auto arrow = [&](qreal x, int sign, Hint hint, QRectF& hit) {
+				if (opacity > .2) hit = QRectF(origin.x() + (x - 21) * size, origin.y(), 42 * size, 44 * size);
+				if (m_hover == hint) {
+					p.setPen(Qt::NoPen);
+					p.setBrush(QColor(255, 255, 255, 32));
+					p.drawRoundedRect(QRectF(x - 16, 6, 32, 32), 7, 7);
+				}
+				p.setPen(QPen(Qt::white, 2., Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+				p.drawPolyline(QPolygonF{{x - 2*sign, 16}, {x + 4*sign, 22}, {x - 2*sign, 28}});
+			};
+			arrow(23, -1, Hint::Previous, m_previous_button);
+			arrow(135, 1, Hint::Next, m_next_button);
+			text({44, 0, 70, 44}, tr("Browse"), 14, true, Qt::white);
 			p.setPen(QColor(255, 255, 255, 54));
-			for (int x: {150, 244}) p.drawLine(x, 13, x, 31);
-			text({151, 0, 92, 44}, QStringLiteral("%1 / %2").arg(m_index + 1).arg(m_rows.size()),
+			for (int x: {158, 250}) p.drawLine(x, 13, x, 31);
+			text({158, 0, 92, 44}, QStringLiteral("%1 / %2").arg(m_index + 1).arg(m_rows.size()),
 			     14, true, m_accent.lighter(135));
 		}
 		const qreal x = width - 158;
 		if (opacity > .2) m_full = QRectF(origin.x() + x * size, origin.y(), 158 * size, 44 * size);
-		if (m_hover_exit) {
+		if (m_hover == Hint::Fullscreen) {
 			p.setPen(Qt::NoPen);
 			p.setBrush(QColor(255, 255, 255, 28));
-			p.drawRoundedRect(QRectF(x + 4, 4, 150, 36), 18, 18);
+			p.drawRoundedRect(QRectF(x + 4, 4, 150, 36), 8, 8);
 		}
 		key(x + 13, 36, full ? tr("Esc") : tr("F11"));
 		text({x + 52, 0, 96, 44}, full ? tr("Exit fullscreen") : tr("Fullscreen"), 13, true, Qt::white);
