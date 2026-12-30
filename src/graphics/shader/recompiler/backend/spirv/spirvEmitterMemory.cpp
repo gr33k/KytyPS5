@@ -1592,8 +1592,11 @@ uint32_t EmitAppendConsume(ValueEmitContext& ctx, const IR::Inst& inst) {
 	    state.lane_count == 2
 	        ? Binary(state, spv::OpBitwiseAnd, TypeU32(state), first, ConstantU32(state, 31))
 	        : first;
-	const auto is_first       = Binary(state, spv::OpIEqual, TypeBool(state),
-	                                   EmitSubgroupLocalInvocationId(state), source_lane);
+	const auto physical_lane = EmitSubgroupLocalInvocationId(state);
+	const auto is_first = Binary(state, spv::OpIEqual, TypeBool(state),
+	                             physical_lane, source_lane);
+	const auto has_writers = Binary(state, spv::OpINotEqual, TypeBool(state), count,
+	                                ConstantU32(state, 0));
 	auto bounds = EmitMemoryElementInBounds(state, access, index);
 	if (mem.kind == IR::ResourceKind::Gds) {
 		bounds = AndCondition(state, bounds, region_bounds);
@@ -1613,10 +1616,13 @@ uint32_t EmitAppendConsume(ValueEmitContext& ctx, const IR::Inst& inst) {
 		                          ConstantU32(state, spv::MemorySemanticsMaskNone), count);
 		return value;
 	});
+	// An empty EXEC has no elected writer. Keep the shuffle source valid
+	// even when physical lane zero was never launched, and return zero.
+	const auto safe_lane = Select(state, TypeU32(state), has_writers, source_lane, physical_lane);
 	const auto result = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpGroupNonUniformShuffle, TypeU32(state), result,
-	                          ConstantU32(state, spv::ScopeSubgroup), atomic, source_lane);
-	return result;
+	                          ConstantU32(state, spv::ScopeSubgroup), atomic, safe_lane);
+	return Select(state, TypeU32(state), has_writers, result, ConstantU32(state, 0));
 }
 
 uint32_t EmitReadConst(ValueEmitContext& ctx, const IR::Inst& inst) {
