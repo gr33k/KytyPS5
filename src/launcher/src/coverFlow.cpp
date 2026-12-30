@@ -333,8 +333,8 @@ void CoverFlow::paintGL() {
 	if (!m_trophies.isEmpty()) meta << m_trophies;
 	text(QRectF(12, h*.821, w-24, h*.055), meta.join(QStringLiteral("    ·    ")),
 	     int(16*scale), false, QColor(210,220,239));
-	text(QRectF(0, h*.91, w, h*.07), tr("←  →   Browse       Enter   Run       %1 / %2")
-	     .arg(m_index+1).arg(m_rows.size()), int(14*scale), true, QColor(190,205,228));
+	text(QRectF(12, 12, 178, 36), tr("←  Browse  →     %1 / %2")
+	     .arg(m_index+1).arg(m_rows.size()), 13, true, Qt::white);
 	m_left = QRectF(12, cy-23, 46, 46);
 	m_right = QRectF(w-58, cy-23, 46, 46);
 	for (const auto& button: {m_left, m_right}) {

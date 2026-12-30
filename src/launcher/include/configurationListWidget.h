@@ -32,7 +32,7 @@ public:
 	explicit ConfigurationListWidget(QWidget* parent = nullptr);
 	~ConfigurationListWidget() override;
 
-	void SetRunEnabled(bool flag) { m_run_enabled = flag; }
+	void SetRunEnabled(bool flag);
 	void SetRuntimeDirectory(const QString& directory) { m_runtime_directory = directory; }
 	void SetControllerPreview(ControllerPreview* preview);
 
@@ -49,6 +49,8 @@ public:
 	bool EnsureGameDirectory();
 	void ScanGameDirectory();
 	void ShowDetails();
+	void ManageSaves();
+	void SmartCheck();
 	void ContinuePlaying();
 	LibraryDatabase& Database() { return m_database; }
 	QLineEdit* SearchField() const { return m_search; }

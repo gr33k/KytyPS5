@@ -7,6 +7,8 @@
 #include "controllerPreview.h"
 #include "gameContent.h"
 #include "launcherTheme.h"
+#include "launchServices.h"
+#include <QtConcurrentRun>
 #include "patchesDialog.h"
 #include "titleSound.h"
 #include "common/archive.h"
@@ -143,7 +145,7 @@ private:
 	QString         m_version;
 
 	QProcess m_process;
-	bool     m_expect_kill  = false;
+	QLockFile m_runtime_lock{Launch::Runtime() + "/.kyty-session.lock"};
 	QString  m_last_log_path;
 	QElapsedTimer m_run_timer;
 	QString m_session, m_session_path;
@@ -250,18 +252,17 @@ void MainDialogPrivate::Setup(MainDialog* main_dialog) {
 	        static_cast<void (QProcess::*)(int, QProcess::ExitStatus)>(&QProcess::finished),
 	        this, [this, checkpoint](int exitCode, QProcess::ExitStatus exitStatus) {
 		        checkpoint->stop();
+		        m_runtime_lock.unlock();
 		        const bool failed =
 		            (exitStatus == QProcess::CrashExit || exitCode != 0);
-		        if (!failed || m_expect_kill || m_run_timer.elapsed() >= 30000) SavePlaytime();
+		        if (!failed || m_run_timer.elapsed() >= 30000) SavePlaytime();
 		        m_session.clear();
-		        const bool expect_kill = m_expect_kill;
-		        m_expect_kill          = false;
 		        QPointer<ConfigurationItem> finished_item = m_running_item;
 		        if (m_running_item != nullptr) {
 			        m_running_item->SetRunning(false);
 		        }
 		        Update();
-		        if (failed && !expect_kill && finished_item != nullptr) {
+		        if (failed && finished_item != nullptr) {
 			        ShowFailureDialog(exitCode, exitStatus);
 		        }
 	        });
@@ -1156,23 +1157,56 @@ void MainDialogPrivate::Run(const QString& activity) {
 		return;
 	}
 
-	// Starting a game while another is running stops the previous one
-	// first, so a failed run can never block the next launch.
-	if (m_process.state() != QProcess::NotRunning) {
-		m_expect_kill = true;
-		m_process.kill();
-		m_process.waitForFinished(5000);
-	}
-	if (m_process.state() != QProcess::NotRunning) {
-		m_expect_kill = false;
-		QMessageBox::warning(m_main_dialog, tr("Run game"),
-		                     tr("The previous game is still running and could not be stopped."));
+	if (m_process.state() != QProcess::NotRunning || !m_runtime_lock.tryLock()) {
+		QMessageBox::warning(m_main_dialog, tr("Smart Launch"),
+		                     tr("A game or save operation is already active. Finish it before starting another game."));
 		return;
 	}
-
-
 	m_running_item = m_ui->widget->GetSelectedItem();
-	if (m_running_item == nullptr) {
+	auto info = m_ui->widget->CreateConfiguration(*m_running_item);
+	info->launch_activity = activity;
+	// The fullscreen library is a session choice. Never rewrite the saved game profile.
+	info->fullscreen_enabled |= m_main_dialog->isFullScreen() || m_fullscreen->isChecked();
+	QProgressDialog progress(tr("Checking game files, Vulkan and save backups…"), {}, 0, 0, m_main_dialog);
+	progress.setWindowTitle(tr("Smart Launch"));
+	progress.setWindowModality(Qt::ApplicationModal);
+	progress.setCancelButton(nullptr);
+	progress.setMinimumDuration(0);
+	QFutureWatcher<QJsonObject> task;
+	QEventLoop loop;
+	connect(&task, &QFutureWatcher<QJsonObject>::finished, &loop, &QEventLoop::quit);
+	task.setFuture(QtConcurrent::run([base = info->basedir, elf = info->elf, gpu = info->gpu_index]() {
+		auto report = Launch::Check(base, gpu, elf);
+		if (report["ok"].toBool()) {
+			const auto error = Launch::Backup(Launch::Runtime(), report["title"].toString());
+			if (!error.isEmpty()) report["errors"] = QJsonArray{error};
+		}
+		return report;
+	}));
+	progress.show();
+	loop.exec();
+	progress.close();
+	const auto report = task.result();
+	auto errors = report["errors"].toArray().toVariantList();
+	QStringList messages;
+	for (const auto& e : errors) messages << e.toString();
+	if (!messages.isEmpty()) {
+		for (const QJsonValue gpu : report["devices"].toArray()) {
+			if (!gpu["compatible"].toBool())
+				messages << gpu["name"].toString() + ": " + gpu["missing"].toVariant().toStringList().join(", ");
+		}
+		m_runtime_lock.unlock();
+		m_running_item = nullptr;
+		QMessageBox::warning(m_main_dialog, tr("Smart Launch"), messages.join("\n\n"));
+		return;
+	}
+	if (!m_running_item || m_update_checker->IsInstalling() ||
+	    (!report["warnings"].toArray().isEmpty() &&
+	     QMessageBox::question(m_main_dialog, tr("Smart Launch"),
+	         report["warnings"].toVariant().toStringList().join("\n") + tr("\n\nLaunch anyway?"),
+	         QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)) {
+		m_runtime_lock.unlock();
+		m_running_item = nullptr;
 		return;
 	}
 
@@ -1180,12 +1214,11 @@ void MainDialogPrivate::Run(const QString& activity) {
 	m_controller_preview.SetSuspended(true);
 	m_title_sound.SetTitle({});
 
-	auto info = m_ui->widget->CreateConfiguration(*m_running_item);
-	info->launch_activity = activity;
 	m_run_timer.start();
 	m_main_dialog->RunInterpreter(&m_process, *info);
 
 	if (m_process.state() == QProcess::NotRunning && m_running_item != nullptr) {
+		m_runtime_lock.unlock();
 		// The emulator never started (see the launch error, if any).
 		m_running_item->SetRunning(false);
 		m_running_item = nullptr;
@@ -1519,6 +1552,12 @@ void MainDialogPrivate::ShowFailureDialog(int exitCode, QProcess::ExitStatus exi
 	        ? tr("The emulator crashed.")
 	        : tr("The emulator exited with code %1.").arg(exitCode);
 	QString detail = tr("\n\nFull output was saved to:\n%1").arg(m_last_log_path);
+	QFile log(m_last_log_path);
+	if (log.open(QIODevice::ReadOnly)) {
+		log.seek(qMax<qint64>(0, log.size() - 65536));
+		const auto advice = Launch::Diagnosis(QString::fromUtf8(log.readAll()));
+		if (!advice.isEmpty()) detail.prepend("\n\n" + advice);
+	}
 	if (m_run_timer.isValid()) {
 		const qint64 ms    = m_run_timer.elapsed();
 		const qint64 total = ms / 1000;

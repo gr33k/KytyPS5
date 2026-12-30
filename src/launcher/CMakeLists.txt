@@ -38,6 +38,15 @@ endif()
 target_include_directories(launcher PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/src")
 set_target_properties(launcher PROPERTIES AUTOUIC ON AUTOMOC ON AUTORCC ON)
 
+add_executable(kyty_hub hub/main.cpp src/launchServices.cpp src/saveManager.cpp
+	src/gameContent.cpp src/libraryDatabase.cpp)
+target_include_directories(kyty_hub PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_link_libraries(kyty_hub Qt6::Core Qt6::Sql Vulkan::Headers common)
+add_dependencies(launcher kyty_hub)
+if(NOT APPLE)
+	install(TARGETS kyty_hub RUNTIME DESTINATION .)
+endif()
+
 add_executable(launcher_game_views_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/LauncherGameViewsTests.cpp"
 	src/gameContent.cpp
@@ -51,6 +60,12 @@ set_target_properties(launcher_game_views_tests PROPERTIES AUTOUIC ON AUTORCC ON
 
 find_package(Qt6Test QUIET)
 if(TARGET Qt6::Test)
+	add_executable(launcher_services_tests EXCLUDE_FROM_ALL
+		"${KYTY_TESTS_DIR}/LauncherServicesTests.cpp" src/launchServices.cpp src/saveManager.cpp src/gameContent.cpp)
+	target_link_libraries(launcher_services_tests Qt6::Test Vulkan::Headers common)
+	target_include_directories(launcher_services_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+	set_target_properties(launcher_services_tests PROPERTIES AUTOMOC ON)
+	add_executable(hub_fixture EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/HubFixture.cpp")
 	add_executable(launcher_library_tests EXCLUDE_FROM_ALL
 		"${KYTY_TESTS_DIR}/LauncherLibraryTests.cpp" src/libraryDatabase.cpp)
 	target_link_libraries(launcher_library_tests Qt6::Test Qt6::Sql)
@@ -178,7 +193,7 @@ if(WIN32)
     ")
 elseif(LINUX)
 	# Bundle the Qt runtime and plugins.
-	set_target_properties(launcher PROPERTIES
+	set_target_properties(launcher kyty_hub PROPERTIES
 		INSTALL_RPATH "$ORIGIN/lib"
 		BUILD_WITH_INSTALL_RPATH FALSE
 		LINK_FLAGS "${KYTY_LD_OPTIONS} -Wl,--disable-new-dtags")
@@ -204,7 +219,7 @@ elseif(LINUX)
 	if(kyty_qt_plugins_dir)
 		message(STATUS "Qt plugins for launcher deployment: ${kyty_qt_plugins_dir}")
 		set(kyty_qt_plugin_files "")
-		foreach(kyty_qt_plugin platforms tls imageformats xcbglintegrations wayland-shell-integration)
+		foreach(kyty_qt_plugin platforms tls imageformats sqldrivers xcbglintegrations wayland-shell-integration)
 			if(IS_DIRECTORY "${kyty_qt_plugins_dir}/${kyty_qt_plugin}")
 				file(GLOB kyty_qt_plugin_group
 					"${kyty_qt_plugins_dir}/${kyty_qt_plugin}/*.so"

@@ -926,6 +926,12 @@ Swapchain::Status Swapchain::Present() {
 			return Status::SurfaceLost;
 		default: EXIT("vkQueuePresentKHR failed: %s\n", vk::to_string(result).c_str());
 	}
+	static const bool first_present = [] {
+		std::puts("KYTY_FIRST_PRESENT");
+		std::fflush(stdout);
+		return true;
+	}();
+	(void)first_present;
 	m_frame_index = (m_frame_index + 1u) % static_cast<uint32_t>(m_images.size());
 	return Status::Success;
 }

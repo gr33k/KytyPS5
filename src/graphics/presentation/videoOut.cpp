@@ -1170,6 +1170,12 @@ bool FlipQueue::Flip() {
 		}
 		if (layer_count != 0) {
 			m_presenter.Present(std::span(layers.data(), layer_count));
+			static const bool guest_flip = [] {
+				std::puts("KYTY_GUEST_FLIP");
+				std::fflush(stdout);
+				return true;
+			}();
+			(void)guest_flip;
 		}
 		if (requests[0].cfg->bus == 0) {
 			Graphics::PerformanceOverlayRecordFlip(m_width, m_height);

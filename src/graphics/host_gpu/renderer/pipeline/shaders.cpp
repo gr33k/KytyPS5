@@ -225,7 +225,8 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 		tess_eval_shader_module    = CompileSPV(shaders.evaluation, graphics.device);
 	}
 
-	vk::PipelineShaderStageCreateInfo shader_stages[4] {};
+	// Guest stages plus an optional task stage and generated rect-list pair.
+	vk::PipelineShaderStageCreateInfo shader_stages[7] {};
 	uint32_t                          shader_stage_count = 0;
 	for (const auto* stage: stages) {
 		if (stage != nullptr) {
@@ -420,9 +421,19 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	            static_cast<int>(rendering.depth_format),
 	            static_cast<int>(rendering.stencil_format));
 	std::fflush(stdout);
-	const auto result = graphics.device.createGraphicsPipelines(driver_cache, 1, &pipeline_info,
+	auto result = graphics.device.createGraphicsPipelines(driver_cache, 1, &pipeline_info,
 	                                                            nullptr, &pipeline.pipeline);
-	if (result != vk::Result::eSuccess) {
+	// Preserve the attachment contract before considering the old depth workaround.
+	// A failed compilation must not poison or reuse the driver's pipeline cache.
+	if (result == vk::Result::eErrorUnknown) {
+		auto cold = pipeline_info;
+		cold.flags |= vk::PipelineCreateFlagBits::eDisableOptimization;
+		result = graphics.device.createGraphicsPipelines(nullptr, 1, &cold, nullptr, &pipeline.pipeline);
+		std::printf("Graphics pipeline retry (uncached, unoptimized, original attachments): %s\n",
+		            std::string(magic_enum::enum_name(result)).c_str());
+		std::fflush(stdout);
+	}
+	if (result == vk::Result::eErrorUnknown && with_depth) {
 		std::printf("Graphics pipeline creation failed: result=%s (%d), stages=%u, color=%u, depth=%s\n",
 		            std::string(magic_enum::enum_name(result)).c_str(), static_cast<int>(result),
 		            static_cast<unsigned>(shader_stage_count),
@@ -453,23 +464,14 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 			std::printf("  adopting the pipeline without depth\n");
 			pipeline.pipeline = retry_pipeline;
 		}
-		// And with a 32-bit depth format instead of the requested one.
-		vk::GraphicsPipelineCreateInfo d32_info = pipeline_info;
-		vk::PipelineRenderingCreateInfo d32_rendering = rendering_info;
-		d32_rendering.depthAttachmentFormat   = vk::Format::eD32Sfloat;
-		d32_rendering.stencilAttachmentFormat = vk::Format::eUndefined;
-		d32_info.pNext = &d32_rendering;
-		vk::Pipeline d32_pipeline;
-		const auto   d32_result = graphics.device.createGraphicsPipelines(
-		      driver_cache, 1, &d32_info, nullptr, &d32_pipeline);
-		std::printf("  retry with D32_SFLOAT depth: %s\n",
-		            std::string(magic_enum::enum_name(d32_result)).c_str());
-		std::fflush(stdout);
-		if (d32_result == vk::Result::eSuccess) {
-			graphics.device.destroyPipeline(d32_pipeline, nullptr);
-		}
+		result = retry_result;
 	}
-	EXIT_NOT_IMPLEMENTED(pipeline.pipeline == nullptr);
+	if (result != vk::Result::eSuccess || !pipeline.pipeline) {
+		EXIT("Graphics pipeline creation failed: result=%d vs=0x%llX ps=0x%llX depth=%d stencil=%d\n",
+		     int(result), static_cast<unsigned long long>(vertex.id),
+		     pixel ? static_cast<unsigned long long>(pixel->id) : 0ull,
+		     int(rendering.depth_format), int(rendering.stencil_format));
+	}
 
 	graphics.device.destroyShaderModule(tess_control_shader_module, nullptr);
 	graphics.device.destroyShaderModule(tess_eval_shader_module, nullptr);
@@ -503,9 +505,17 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	info.stage  = comp_shader_stage_info;
 	info.layout = pipeline.pipeline_layout;
 
-	const auto result =
+	auto result =
 	    graphics.device.createComputePipelines(driver_cache, 1, &info, nullptr, &pipeline.pipeline);
-	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
+	if (result == vk::Result::eErrorUnknown) {
+		info.flags |= vk::PipelineCreateFlagBits::eDisableOptimization;
+		result = graphics.device.createComputePipelines(nullptr, 1, &info, nullptr, &pipeline.pipeline);
+		std::printf("Compute pipeline retry (uncached, unoptimized): %d\n", int(result));
+	}
+	if (result != vk::Result::eSuccess || !pipeline.pipeline) {
+		EXIT("Compute pipeline creation failed: result=%d cs=0x%llX wave=%u\n",
+		     int(result), static_cast<unsigned long long>(module.id), unsigned(wave_size));
+	}
 }
 
 } // namespace Libs::Graphics

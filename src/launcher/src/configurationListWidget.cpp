@@ -11,6 +11,7 @@
 #include "configurationEditDialog.h"
 #include "configurationItem.h"
 #include "gameContent.h"
+#include "launchServices.h"
 #include "gameViews.h"
 #include "inputMappingDialog.h"
 #include "mainDialog.h"
@@ -90,7 +91,6 @@ constexpr char CONF_GAME_DIRS[]    = "game_dirs";
 constexpr char CONF_ADDONS_DIR[]   = "addons_dir";
 constexpr char CONF_ADDCONT[]      = "AdditionalContent";
 constexpr char CONF_GLOBAL[]       = "GlobalConfiguration";
-constexpr char SAVE_DATA_DIR[]     = "_SaveData";
 
 static QString NormalizeGameDirectory(const QString& dir) {
 	const auto trimmed = dir.trimmed();
@@ -148,52 +148,12 @@ static QStringList SettingsStringList(const QVariant& value) {
 	return text.isEmpty() ? QStringList() : QStringList({text});
 }
 
-static void AddSaveDataDir(QStringList* dirs, QSet<QString>* seen, const QString& root,
-                           const QString& title_id) {
-	const auto path = QDir(root).filePath(
-	    QStringLiteral("%1/%2").arg(QString::fromLatin1(SAVE_DATA_DIR), title_id));
-	QDir dir(path);
-	if (!dir.exists()) {
-		return;
-	}
-
-	const auto absolute  = dir.absolutePath();
-	auto       canonical = QFileInfo(absolute).canonicalFilePath();
-	if (canonical.isEmpty()) {
-		canonical = absolute;
-	}
-	canonical = QDir::cleanPath(canonical);
-
-	if (!seen->contains(canonical)) {
-		seen->insert(canonical);
-		dirs->append(absolute);
-	}
-}
-
 static QStringList GetSaveDataDirs(const Configuration& info) {
-	QStringList dirs;
-	if (info.title_id.trimmed().isEmpty()) {
-		return dirs;
-	}
-
-	QSet<QString> seen;
-	QStringList   roots({QDir::currentPath(), QCoreApplication::applicationDirPath()});
-
-	QDir current_parent(QDir::currentPath());
-	if (current_parent.cdUp()) {
-		roots.append(current_parent.absolutePath());
-	}
-
-	QDir app_parent(QCoreApplication::applicationDirPath());
-	if (app_parent.cdUp()) {
-		roots.append(app_parent.absolutePath());
-	}
-
-	for (const auto& root: roots) {
-		AddSaveDataDir(&dirs, &seen, root, info.title_id.trimmed());
-	}
-
-	return dirs;
+	// The removal action must never reach a different profile or follow a
+	// canonical path outside the tree protected by the pre-removal backup.
+	const auto path = Launch::SavePath(Launch::Runtime(), info.title_id);
+	if (path.isEmpty() || !QDir(path).exists()) return {};
+	return {path};
 }
 
 ConfigurationListWidget::ConfigurationListWidget(QWidget* parent)
@@ -231,23 +191,60 @@ ConfigurationListWidget::ConfigurationListWidget(QWidget* parent)
 	SetupGameGrid(m_ui->cfgs_list, m_ui->cfgs_grid);
 	m_flow = new CoverFlow(m_ui->cfgs_list, m_ui->game_views);
 	m_ui->game_views->addWidget(m_flow);
-	auto* flow_actions = new QHBoxLayout(m_flow);
-	flow_actions->setContentsMargins(14, 12, 14, 0);
-	flow_actions->setAlignment(Qt::AlignTop | Qt::AlignLeft);
+	// The cover and backdrop stay unobstructed. Use one keyboard legend below the metadata.
+	auto* footer = new QVBoxLayout(m_flow);
+	footer->setContentsMargins(0, 0, 0, 0);
+	footer->addStretch(88);
+	auto* strip = new QWidget(m_flow);
+	strip->setAttribute(Qt::WA_TranslucentBackground);
+	strip->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+	footer->addWidget(strip, 12);
+	auto* flow_actions = new QHBoxLayout;
+	strip->setLayout(flow_actions);
+	flow_actions->setContentsMargins(0, 0, 0, 0);
+	flow_actions->setSpacing(12);
+	flow_actions->addStretch();
 	const auto flow_button = [this, flow_actions](const QString& name, const QString& shortcut) {
 		auto* button = new QToolButton(m_flow);
 		button->setText(name);
+		button->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+		const int keyWidth = shortcut.size() > 5 ? 60 : 50;
+		QPixmap cap((keyWidth + 6) * 2, 48);
+		cap.setDevicePixelRatio(2);
+		cap.fill(Qt::transparent);
+		QPainter painter(&cap);
+		painter.setRenderHint(QPainter::Antialiasing);
+		painter.setBrush(QColor(39, 50, 68));
+		painter.setPen(QColor(93, 111, 138));
+		painter.drawRoundedRect(QRectF(.5, .5, keyWidth - 1., 23.), 5, 5);
+		auto font = button->font();
+		font.setPixelSize(12);
+		font.setWeight(QFont::DemiBold);
+		painter.setFont(font);
+		painter.setPen(QColor(225, 234, 247));
+		painter.drawText(QRect(0, 0, keyWidth, 24), Qt::AlignCenter, shortcut);
+		painter.end();
+		button->setIcon(QIcon(cap));
+		button->setIconSize(QSize(keyWidth + 6, 24));
+		button->setFocusPolicy(Qt::TabFocus);
+		button->setAccessibleName(name);
 		button->setToolTip(name + " (" + shortcut + ")");
 		button->setCursor(Qt::PointingHandCursor);
-		button->setStyleSheet("QToolButton {color:white; background:rgba(8,12,22,175);"
-		                      "padding:7px 12px; border:1px solid rgba(255,255,255,65); border-radius:5px;}"
-		                      "QToolButton:hover,QToolButton:focus {background:palette(highlight);}"
+		button->setStyleSheet("QToolButton {color:#d5dfef; background:transparent; font: 600 14px 'Segoe UI';"
+		                      "padding:8px 12px; border:1px solid transparent; border-radius:6px;}"
+		                      "QToolButton:hover,QToolButton:focus {background:#243247; color:white; border-color:#657c98;}"
+		                      "QToolButton:pressed {background:#374f71;}"
 		                      "QToolButton:disabled {color:#959aa5;}");
 		flow_actions->addWidget(button);
 		return button;
 	};
+	auto* run = flow_button(tr("Run"), tr("Enter"));
+	run->setObjectName("coverRun");
+	run->setEnabled(false);
+	connect(run, &QToolButton::clicked, m_flow, &CoverFlow::Activate);
 	auto* details = flow_button(tr("Game Details"), "Ctrl+I");
 	auto* recent = flow_button(tr("Continue Playing"), "Ctrl+J");
+	flow_actions->addStretch();
 	details->setEnabled(false);
 	connect(this, &ConfigurationListWidget::Select, details, [this, details]() {
 		details->setEnabled(m_selected_item != nullptr);
@@ -329,6 +326,11 @@ bool ConfigurationListWidget::IsColumnVisible(int column) const {
 void ConfigurationListWidget::SetColumnVisible(int column, bool visible) {
 	m_ui->cfgs_list->setColumnHidden(column, !visible);
 	WriteSettings();
+}
+
+void ConfigurationListWidget::SetRunEnabled(bool enabled) {
+	m_run_enabled = enabled;
+	m_flow->findChild<QToolButton*>("coverRun")->setEnabled(enabled);
 }
 
 void ConfigurationListWidget::SetControllerPreview(ControllerPreview* preview) {
@@ -1248,6 +1250,13 @@ void ConfigurationListWidget::remove_save_data() {
 		return;
 	}
 
+	const auto root = Launch::Runtime();
+	const auto serial = item->GetInfo().title_id;
+	QLockFile lock(root + "/.kyty-session.lock");
+	if (!lock.tryLock() || Launch::SavePath(root, serial).isEmpty()) {
+		QMessageBox::warning(this, tr("Save Manager"), tr("Check the title ID and close any active game first."));
+		return;
+	}
 	const auto save_data_dirs = GetSaveDataDirs(item->GetInfo());
 	if (save_data_dirs.isEmpty()) {
 		QMessageBox::information(this, tr("Remove save data"),
@@ -1258,10 +1267,16 @@ void ConfigurationListWidget::remove_save_data() {
 	const auto title =
 	    !item->GetInfo().name.isEmpty() ? item->GetInfo().name : item->GetInfo().title_id;
 	const auto text =
-	    tr("Remove save data for \"%1\"?\n\nThis will delete:\n%2\n\nThis cannot be undone.")
+	    tr("Remove save data for \"%1\"?\n\nThis will delete:\n%2\n\nA backup of the current runtime saves will be made first.")
 	        .arg(title, save_data_dirs.join(QLatin1Char('\n')));
 
-	if (QMessageBox::Yes != QMessageBox::question(this, tr("Remove save data"), text)) {
+	if (QMessageBox::Yes != QMessageBox::question(this, tr("Remove save data"), text,
+	                                             QMessageBox::Yes | QMessageBox::No, QMessageBox::No)) {
+		return;
+	}
+	const auto error = Launch::Backup(root, serial);
+	if (!error.isEmpty()) {
+		QMessageBox::warning(this, tr("Save Manager"), error);
 		return;
 	}
 
@@ -1439,6 +1454,119 @@ static QString LastPlayed(const PlayStats& stats) {
 	       QLocale().toString(local.time(), QLocale::ShortFormat);
 }
 
+void ConfigurationListWidget::SmartCheck() {
+	if (!m_selected_item) return;
+	const auto config = CreateConfiguration(*m_selected_item);
+	QDialog dialog(this);
+	dialog.setWindowTitle(tr("Smart Launch"));
+	auto* layout = new QVBoxLayout(&dialog);
+	layout->setContentsMargins(20, 20, 20, 20);
+	auto* text = new QLabel(tr("Checking game files and Vulkan…"));
+	text->setTextFormat(Qt::PlainText);
+	text->setWordWrap(true);
+	text->setMinimumWidth(430);
+	text->setTextInteractionFlags(Qt::TextSelectableByMouse);
+	layout->addWidget(text);
+	auto* buttons = new QDialogButtonBox(QDialogButtonBox::Close);
+	layout->addWidget(buttons);
+	connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+	auto* watcher = new QFutureWatcher<QJsonObject>(&dialog);
+	connect(watcher, &QFutureWatcher<QJsonObject>::finished, &dialog, [watcher, text]() {
+		const auto report = watcher->result();
+		QStringList lines;
+		if (report["ok"].toBool()) lines << tr("Launch checks passed. Gameplay compatibility is untested.");
+		lines << report["errors"].toVariant().toStringList() << report["warnings"].toVariant().toStringList();
+		for (const QJsonValue gpu : report["devices"].toArray()) {
+			lines << gpu["name"].toString() + "  ·  Vulkan " + gpu["api"].toString() + "\n" +
+			    (gpu["compatible"].toBool() ? tr("Required device features available") :
+			     tr("Missing: ") + gpu["missing"].toVariant().toStringList().join(", "));
+			if (!gpu["limitations"].toArray().isEmpty())
+				lines.last() += tr("\nSome games may need: ") + gpu["limitations"].toVariant().toStringList().join(", ");
+		}
+		text->setText(lines.join("\n\n"));
+	});
+	watcher->setFuture(QtConcurrent::run(Launch::Check, config->basedir, config->gpu_index, config->elf));
+	dialog.exec();
+}
+
+void ConfigurationListWidget::ManageSaves() {
+	if (!m_selected_item) return;
+	const auto& info = m_selected_item->GetInfo();
+	const auto title = info.title_id.isEmpty() ? QStringLiteral("UNKNOWN") : info.title_id;
+	const auto root = Launch::Runtime();
+	QLockFile lock(root + "/.kyty-session.lock");
+	if (!lock.tryLock() || Launch::SavePath(root, title).isEmpty()) {
+		QMessageBox::warning(this, tr("Save Manager"), tr("Check the title ID and close the running game before managing saves."));
+		return;
+	}
+	QDialog dialog(this);
+	dialog.setWindowTitle(tr("Save Manager — %1").arg(info.name));
+	dialog.resize(570, 365);
+	auto* layout = new QVBoxLayout(&dialog);
+	layout->setContentsMargins(18, 18, 18, 18);
+	layout->setSpacing(12);
+	const auto path = Launch::SavePath(root, title);
+	auto* folder = new QLineEdit(QDir::toNativeSeparators(path));
+	folder->setReadOnly(true);
+	layout->addWidget(folder);
+	layout->addWidget(new QLabel(tr("Backups · newest first (UTC)")));
+	auto* list = new QListWidget;
+	layout->addWidget(list);
+	auto* status = new QLabel;
+	status->setWordWrap(true);
+	status->setTextFormat(Qt::PlainText);
+	layout->addWidget(status);
+	auto* buttons = new QDialogButtonBox(QDialogButtonBox::Close);
+	layout->addWidget(buttons);
+	auto* browse = buttons->addButton(tr("Browse Saves"), QDialogButtonBox::ActionRole);
+	auto* backup = buttons->addButton(tr("Back Up Now"), QDialogButtonBox::ActionRole);
+	auto* restore = buttons->addButton(tr("Restore…"), QDialogButtonBox::ActionRole);
+	const auto refresh = [&]() {
+		list->clear();
+		for (const auto& id : Launch::Snapshots(root, title)) {
+			auto* item = new QListWidgetItem(QDateTime::fromString(id.left(23), "yyyy-MM-dd_HH-mm-ss-zzz")
+			                                    .toString("dd MMM yyyy    HH:mm:ss") + "    ·    " + id.right(8), list);
+			item->setData(Qt::UserRole, id);
+		}
+		if (list->count()) list->setCurrentRow(0);
+		restore->setEnabled(list->count() > 0);
+		browse->setEnabled(QDir(path).exists() || QDir(root + "/_SaveData/[users]").exists());
+		status->setText(list->count() ? tr("A verified backup is made before every launch and restore.") :
+		                                tr("No backups yet. Existing saves are backed up automatically before launch."));
+	};
+	connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+	connect(browse, &QPushButton::clicked, &dialog, [&]() {
+		QDesktopServices::openUrl(QUrl::fromLocalFile(QDir(path).exists() ? path : root + "/_SaveData/[users]"));
+	});
+	const auto perform = [&](QString id) {
+		QProgressDialog busy(tr("Copying and verifying saves…"), {}, 0, 0, &dialog);
+		busy.setCancelButton(nullptr);
+		busy.setWindowModality(Qt::ApplicationModal);
+		QFutureWatcher<QString> watcher;
+		QEventLoop loop;
+		connect(&watcher, &QFutureWatcher<QString>::finished, &loop, &QEventLoop::quit);
+		watcher.setFuture(QtConcurrent::run([root, title, id]() {
+			if (!id.isEmpty()) return Launch::Restore(root, title, id);
+			QString created;
+			const auto error = Launch::Backup(root, title, &created);
+			return error.isEmpty() && created.isEmpty() ? tr("No save files found for this title.") : error;
+		}));
+		busy.show();
+		loop.exec();
+		refresh();
+		status->setText(watcher.result().isEmpty() ? (id.isEmpty() ? tr("Backup verified.") : tr("Saves restored.")) : watcher.result());
+	};
+	connect(backup, &QPushButton::clicked, &dialog, [&]() { perform({}); });
+	connect(restore, &QPushButton::clicked, &dialog, [&]() {
+		if (list->currentItem() && QMessageBox::question(&dialog, tr("Restore saves"),
+		    tr("Replace the saved slots with the selected backup? Current saves will be backed up first."),
+		    QMessageBox::Yes | QMessageBox::No, QMessageBox::No) == QMessageBox::Yes)
+			perform(list->currentItem()->data(Qt::UserRole).toString());
+	});
+	refresh();
+	dialog.exec();
+}
+
 void ConfigurationListWidget::ShowDetails() {
 	auto* game = m_selected_item;
 	if (!game) return;
@@ -1456,7 +1584,10 @@ void ConfigurationListWidget::ShowDetails() {
 	auto* art = new QLabel;
 	art->setFixedSize(224, 224);
 	art->setAlignment(Qt::AlignCenter);
-	content->addWidget(art, 0, Qt::AlignTop);
+	auto* coverColumn = new QVBoxLayout;
+	coverColumn->setSpacing(10);
+	coverColumn->addWidget(art);
+	content->addLayout(coverColumn);
 	auto* fields = new QGridLayout;
 	fields->setHorizontalSpacing(18);
 	fields->setVerticalSpacing(8);
@@ -1491,11 +1622,19 @@ void ConfigurationListWidget::ShowDetails() {
 	field(tr("Version"), info.gameVersion);
 	field(tr("Firmware"), info.firmwareVer);
 	field(tr("Compatibility"), game->GetStatusCombo()->currentText());
+	auto* check = new QPushButton(tr("Smart Launch"));
+	check->setToolTip(tr("Check game files and GPU support without starting the game"));
+	fields->addWidget(check, row - 1, 2);
+	connect(check, &QPushButton::clicked, this, &ConfigurationListWidget::SmartCheck);
 	auto* size = field(tr("Installed size"), game->text(GAME_SIZE_COLUMN));
 	field(tr("Last played"), LastPlayed(stats));
 	field(tr("Playtime"), PlayDuration(stats.milliseconds));
 	field(tr("Launches"), QString::number(stats.launches));
 	auto* progress = field(tr("Trophies"), game->Offline() ? tr("Offline") : tr("Loading…"));
+	auto* trophies = new QPushButton(tr("View Trophies"));
+	fields->addWidget(trophies, row - 1, 2);
+	trophies->setEnabled(!game->Offline());
+	connect(trophies, &QPushButton::clicked, this, &ConfigurationListWidget::ViewTrophies);
 	if (!info.game_comment.isEmpty()) field(tr("Notes"), info.game_comment.left(240));
 	const auto update = [art, game, size]() {
 		art->setPixmap(game->icon(GAME_NAME_COLUMN).pixmap(224, 224));
@@ -1520,12 +1659,17 @@ void ConfigurationListWidget::ShowDetails() {
 	auto* actions = new QDialogButtonBox(QDialogButtonBox::Close);
 	layout->addWidget(actions);
 	connect(actions, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
-	auto* play = actions->addButton(tr("Run"), QDialogButtonBox::ActionRole);
+	auto* play = new QPushButton(style()->standardIcon(QStyle::SP_MediaPlay), tr("Run"));
+	coverColumn->addWidget(play);
+	play->setMinimumHeight(36);
+	play->setDefault(true);
+	play->setStyleSheet("QPushButton:enabled {background:palette(highlight);color:palette(highlighted-text);"
+	                    "font-weight:600;border-radius:5px;} QPushButton:hover {border:1px solid palette(text);}");
+	coverColumn->addStretch();
 	play->setEnabled(m_run_enabled);
 	connect(play, &QPushButton::clicked, &dialog, &QDialog::accept);
-	auto* trophies = actions->addButton(tr("Trophies"), QDialogButtonBox::ActionRole);
-	trophies->setEnabled(!game->Offline());
-	connect(trophies, &QPushButton::clicked, this, &ConfigurationListWidget::ViewTrophies);
+	auto* saves = actions->addButton(tr("Save Manager"), QDialogButtonBox::ActionRole);
+	connect(saves, &QPushButton::clicked, this, &ConfigurationListWidget::ManageSaves);
 	auto* settings = actions->addButton(tr("Game Settings"), QDialogButtonBox::ActionRole);
 	settings->setEnabled(!game->IsRunning());
 	connect(settings, &QPushButton::clicked, &dialog, [&dialog]() { dialog.done(2); });

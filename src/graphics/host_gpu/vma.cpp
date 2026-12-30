@@ -156,11 +156,18 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 	// The PS5 has one 16 GB pool; a discrete GPU has far less VRAM, and GTA6
 	// loads several GB of textures. Once VRAM is nearly exhausted, put new
 	// images in host-visible memory instead of wedging the driver.
-	{
+	if (physical_device_properties.deviceType == vk::PhysicalDeviceType::eDiscreteGpu) {
 		VmaBudget budgets[VK_MAX_MEMORY_HEAPS] {};
 		vmaGetHeapBudgets(allocator, budgets);
-		const auto& heap = budgets[0];
-		if (heap.budget != 0 && heap.usage >= (1ull << 30)) {
+		// Heap zero can be system memory. Use the largest device-local heap
+		// and reserve the same headroom as GetTotalMemoryBudget().
+		VmaBudget heap{};
+		for (uint32_t i = 0; i < physical_device_memory_properties.memoryHeapCount; ++i) {
+			if ((physical_device_memory_properties.memoryHeaps[i].flags & vk::MemoryHeapFlagBits::eDeviceLocal) &&
+			    budgets[i].budget > heap.budget) heap = budgets[i];
+		}
+		const auto reserve = std::min<uint64_t>(heap.budget / 8, 1ull << 30);
+		if (heap.budget != 0 && heap.usage >= heap.budget - reserve) {
 			alloc_info.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
 			static std::atomic_uint log_count {0};
 			if (log_count.fetch_add(1, std::memory_order_relaxed) < 16) {
@@ -173,9 +180,15 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 	}
 
 	vk::Image::CType native_image = VK_NULL_HANDLE;
-	const auto        result       = static_cast<vk::Result>(
+	auto result = static_cast<vk::Result>(
 	    vmaCreateImage(allocator, static_cast<const vk::ImageCreateInfo::NativeType*>(image_info),
 	                   &alloc_info, &native_image, &image.allocation, nullptr));
+	if (result == vk::Result::eErrorOutOfDeviceMemory && alloc_info.usage == VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE) {
+		alloc_info.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+		result = static_cast<vk::Result>(vmaCreateImage(
+		    allocator, static_cast<const vk::ImageCreateInfo::NativeType*>(image_info),
+		    &alloc_info, &native_image, &image.allocation, nullptr));
+	}
 	image.image = native_image;
 	if (result != vk::Result::eSuccess) {
 		LogMemoryBudget();
