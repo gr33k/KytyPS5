@@ -56,7 +56,10 @@ ImageCreateFlags(const GraphicContext& graphics, const ImageInfo& info, vk::Imag
 	auto usage = vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst;
 	if (info.IsBlock()) {
 		usage |= vk::ImageUsageFlagBits::eSampled;
-		if (graphics.supports_block_texel_view) {
+		// BC5 raw-block writes are the only compressed storage path implemented
+		// by the shader backend; other sampled block formats must not request
+		// speculative storage access.
+		if (graphics.supports_block_texel_view && Prospero::IsBc5Format(info.guest_format)) {
 			const auto storage = usage | vk::ImageUsageFlagBits::eStorage;
 			if (graphics.GetImageFormatProperties(info.pixel_format, HostImageType(info.type),
 			                                      vk::ImageTiling::eOptimal, storage,
